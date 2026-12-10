@@ -1,7 +1,7 @@
 from typing import List
 from backend.scanner.models import Finding
 from backend.utils.http import safe_request
-from datetime import datetime
+from datetime import datetime, timezone
 
 INDICATORS = ["traceback", "stack trace", "fatal error", "/var/www/", "/usr/src/"]
 
@@ -37,7 +37,7 @@ def check_verbose_error(asset_domain: str, web_info: dict) -> List[Finding]:
                     description="The server returns detailed error messages or stack traces, potentially leaking internal paths or frameworks.",
                     evidence={"path": path, "status_code": response["status_code"], "indicator": found_indicator},
                     recommendation="Configure the application to display generic error messages in production.",
-                    detected_at=datetime.utcnow().isoformat()
+                    detected_at=datetime.now(timezone.utc).isoformat()
                 ))
                 break # One verbose error finding per asset is enough
     return findings

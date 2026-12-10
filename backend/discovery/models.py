@@ -1,6 +1,6 @@
 from dataclasses import dataclass, asdict
 from typing import List, Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
 
 @dataclass
 class Asset:
@@ -19,7 +19,7 @@ class Asset:
 
     def __post_init__(self):
         if not self.discovered_at:
-            self.discovered_at = datetime.utcnow().isoformat()
+            self.discovered_at = datetime.now(timezone.utc).isoformat()
         if self.discovery_sources is None:
             self.discovery_sources = ["manual"]
         if self.ports is None:

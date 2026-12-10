@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import warnings
+import ipaddress
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -36,7 +37,10 @@ def _generate_cert_Hierarchy(tmpdir: str):
 
     def _make_ca(cn: str):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        subject = issuer = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, cn)
+        ])
+
         cert = (
             x509.CertificateBuilder()
             .subject_name(subject)
@@ -45,7 +49,28 @@ def _generate_cert_Hierarchy(tmpdir: str):
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(days=1))
             .not_valid_after(now + datetime.timedelta(days=1))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(
+                x509.BasicConstraints(ca=True, path_length=None),
+                critical=True,
+            )
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=None,
+                    decipher_only=None,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                critical=False,
+            )
             .sign(key, hashes.SHA256())
         )
         return key, cert
@@ -53,6 +78,10 @@ def _generate_cert_Hierarchy(tmpdir: str):
     def _make_leaf(ca_key, ca_cert, cn: str, san_dns: str):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        san_entries = [x509.DNSName(san_dns)]
+
+        if san_dns == "localhost":
+            san_entries.append(x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")))
         cert = (
             x509.CertificateBuilder()
             .subject_name(subject)
@@ -61,10 +90,10 @@ def _generate_cert_Hierarchy(tmpdir: str):
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(days=1))
             .not_valid_after(now + datetime.timedelta(days=1))
-            .add_extension(
-                x509.SubjectAlternativeName([x509.DNSName(san_dns)]),
-                critical=False,
-            )
+            .add_extension(x509.SubjectAlternativeName(san_entries),critical=False,)
+
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),critical=False,)
+
             .sign(ca_key, hashes.SHA256())
         )
         return key, cert

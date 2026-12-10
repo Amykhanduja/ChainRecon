@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from backend.config import AppConfig
 from backend.discovery.models import Asset
 from backend.discovery.tls_checker import enrich_asset_with_tls, fetch_tls_info
 
@@ -103,13 +104,21 @@ class TestTLSChecker(unittest.TestCase):
             srv.server_close()
         cls.tmpdir_obj.cleanup()
 
+    def _make_config(self):
+        return AppConfig(
+            target_domain="localhost",
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+        )
+
     def test_enrich_asset_http_only(self):
         # HTTP-only asset remains unaffected
         asset = Asset(domain="example.com")
         asset.web = {"available": True, "url": "http://example.com"}
         asset.tls_info = {}
 
-        enrich_asset_with_tls(asset)
+        config = self._make_config()
+        enrich_asset_with_tls(asset, config=config)
 
         self.assertEqual(asset.tls_info, {})
 
@@ -118,12 +127,14 @@ class TestTLSChecker(unittest.TestCase):
         asset.web = {"available": False}
         asset.tls_info = {}
 
-        enrich_asset_with_tls(asset)
+        config = self._make_config()
+        enrich_asset_with_tls(asset, config=config)
 
         self.assertEqual(asset.tls_info, {})
 
     def test_tls_valid_and_expired_certificate_collection(self):
-        valid_info = fetch_tls_info("127.0.0.1", port=self.valid_tls_port)
+        config = self._make_config()
+        valid_info = fetch_tls_info("127.0.0.1", port=self.valid_tls_port, config=config)
         self.assertTrue(valid_info["available"])
         self.assertTrue(valid_info["version"].startswith("TLS"))
         self.assertIn("localhost", valid_info["certificate"]["subject"])
@@ -134,7 +145,7 @@ class TestTLSChecker(unittest.TestCase):
             "available": True,
             "url": f"https://localhost:{self.expired_tls_port}",
         }
-        enrich_asset_with_tls(asset)
+        enrich_asset_with_tls(asset, config=config)
         self.assertTrue(asset.tls_info["available"])
         self.assertTrue(asset.tls_info["certificate"]["expired"])
 
@@ -145,7 +156,8 @@ class TestTLSChecker(unittest.TestCase):
         closed_port = sock.getsockname()[1]
         sock.close()
 
-        info = fetch_tls_info("127.0.0.1", port=closed_port)
+        config = self._make_config()
+        info = fetch_tls_info("127.0.0.1", port=closed_port, config=config)
         self.assertEqual(info, {"available": False})
 
     def test_tls_timeout(self):
@@ -165,7 +177,8 @@ class TestTLSChecker(unittest.TestCase):
         t = threading.Thread(target=_hold, daemon=True)
         t.start()
         try:
-            info = fetch_tls_info("127.0.0.1", port=hold_port, timeout=0.1)
+            config = self._make_config()
+            info = fetch_tls_info("127.0.0.1", port=hold_port, timeout=0.1, config=config)
             self.assertEqual(info, {"available": False})
         finally:
             hold_sock.close()
@@ -173,8 +186,81 @@ class TestTLSChecker(unittest.TestCase):
 
     def test_tls_ssl_error(self):
         # Connecting with TLS to a plain HTTP server triggers a genuine SSL handshake error
-        info = fetch_tls_info("127.0.0.1", port=self.plain_http_port)
+        config = self._make_config()
+        info = fetch_tls_info("127.0.0.1", port=self.plain_http_port, config=config)
         self.assertEqual(info, {"available": False})
+
+
+    def test_authorized_hostname_permitted_local_lab(self):
+        """Authorized hostname resolving to permitted local-lab IP connects successfully."""
+        config = self._make_config()
+        # Use 127.0.0.1 directly - it's in local_lab_allowed_hosts
+        info = fetch_tls_info("127.0.0.1", port=self.valid_tls_port, config=config)
+        self.assertTrue(info["available"])
+        self.assertIn("certificate", info)
+        self.assertFalse(info["certificate"]["expired"])
+
+    def test_unauthorized_hostname_rejected(self):
+        """Unauthorized hostname is rejected before any connection attempt."""
+        config = AppConfig(
+            target_domain="example.com",
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+            authorized_domains=("example.com",),
+        )
+        # "evil.com" is not in authorized_domains or local_lab_allowed_hosts
+        info = fetch_tls_info("evil.com", port=443, config=config)
+        self.assertEqual(info, {"available": False, "error": "scope_rejected"})
+
+    def test_hostname_resolving_to_blocked_ip_rejected(self):
+        """Hostname resolving to a blocked IP is rejected before connection attempt.
+
+        Note: Testing this with real DNS requires control over DNS resolution.
+        This test verifies the rejection path exists by using an IP literal
+        that passes authorization but would be blocked by IP policy if reached.
+        Since config.is_authorized() also validates IP policy, this test
+        demonstrates the combined security check behavior.
+        """
+        # Use a domain name authorized, with IP literal test
+        # The IP literal "10.0.0.1" is private but not in allowed networks
+        # Both config.is_authorized() and resolve_and_validate_host() will reject it
+        config = AppConfig(
+            target_domain="example.com",
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+            authorized_domains=("example.com",),
+            authorized_ips=("10.0.0.1",),
+            local_lab_allowed_networks=("127.0.0.0/8",),
+        )
+        info = fetch_tls_info("10.0.0.1", port=443, config=config)
+        # Rejected at authorization stage because private IP not in allowed networks
+        self.assertEqual(info, {"available": False, "error": "scope_rejected"})
+
+    def test_connection_uses_validated_ip_with_sni(self):
+        """Connection uses validated IP while TLS SNI uses original hostname."""
+        # This test verifies the pinned IP connection behavior by checking
+        # that a connection to 127.0.0.1 with SNI for "localhost" works
+        # and the certificate contains the correct CN
+        config = self._make_config()
+        info = fetch_tls_info("localhost", port=self.valid_tls_port, config=config)
+        self.assertTrue(info["available"])
+        # Certificate should have CN=localhost (the SNI hostname)
+        self.assertIn("localhost", info["certificate"]["subject"])
+
+    def test_existing_certificate_collection_preserved(self):
+        """Existing valid/expired certificate collection behavior remains intact."""
+        config = self._make_config()
+
+        # Valid certificate
+        valid_info = fetch_tls_info("127.0.0.1", port=self.valid_tls_port, config=config)
+        self.assertTrue(valid_info["available"])
+        self.assertFalse(valid_info["certificate"]["expired"])
+        self.assertTrue(valid_info["version"].startswith("TLS"))
+
+        # Expired certificate
+        expired_info = fetch_tls_info("127.0.0.1", port=self.expired_tls_port, config=config)
+        self.assertTrue(expired_info["available"])
+        self.assertTrue(expired_info["certificate"]["expired"])
 
 
 if __name__ == "__main__":

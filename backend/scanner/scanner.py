@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from backend import config
+from backend.config import AppConfig
 from backend.logger import get_logger
 from backend.scanner.checks.directory_listing import check_directory_listing
 from backend.scanner.checks.exposed_env import check_exposed_env
@@ -25,32 +26,14 @@ class MisconfigurationScanner:
     def __init__(
         self,
         asset_list_path: str,
-        *,
-        authorized_domains: Optional[Iterable[str]] = None,
-        authorized_ips: Optional[Iterable[str]] = None,
-        allow_local_lab: Optional[bool] = None,
-        local_lab_hosts: Optional[Iterable[str]] = None,
-        local_lab_networks: Optional[Iterable[str]] = None,
+        config: Optional[AppConfig] = None,
     ):
         self.asset_list_path = asset_list_path
         self.findings: List[Finding] = []
         self.finding_counter: int = 1
         self.loaded_assets: List[Dict[str, Any]] = []
         self.web_assets: List[Dict[str, Any]] = []
-
-        self.authorized_domains: Optional[Tuple[str, ...]] = (
-            tuple(authorized_domains) if authorized_domains is not None else None
-        )
-        self.authorized_ips: Optional[Tuple[str, ...]] = (
-            tuple(authorized_ips) if authorized_ips is not None else None
-        )
-        self.allow_local_lab: Optional[bool] = allow_local_lab
-        self.local_lab_hosts: Optional[Tuple[str, ...]] = (
-            tuple(local_lab_hosts) if local_lab_hosts is not None else None
-        )
-        self.local_lab_networks: Optional[Tuple[str, ...]] = (
-            tuple(local_lab_networks) if local_lab_networks is not None else None
-        )
+        self.config = config if config is not None else AppConfig()
 
         self.checks = [
             check_security_headers,
@@ -362,31 +345,12 @@ class MisconfigurationScanner:
         ]
         self.web_assets = web_assets
 
-        eff_domains = (
-            self.authorized_domains
-            if self.authorized_domains is not None
-            else tuple(config.AUTHORIZED_DOMAINS)
-        )
-        eff_ips = (
-            self.authorized_ips
-            if self.authorized_ips is not None
-            else tuple(config.AUTHORIZED_IPS)
-        )
-        eff_lab = (
-            bool(self.allow_local_lab)
-            if self.allow_local_lab is not None
-            else bool(config.ALLOW_LOCAL_LAB)
-        )
-        eff_lab_hosts = (
-            self.local_lab_hosts
-            if self.local_lab_hosts is not None
-            else tuple(config.LOCAL_LAB_ALLOWED_HOSTS)
-        )
-        eff_lab_nets = (
-            self.local_lab_networks
-            if self.local_lab_networks is not None
-            else tuple(config.LOCAL_LAB_ALLOWED_NETWORKS)
-        )
+        # Extract scope configuration from AppConfig
+        eff_domains = self.config.authorized_domains
+        eff_ips = self.config.authorized_ips
+        eff_lab = self.config.allow_local_lab
+        eff_lab_hosts = self.config.local_lab_allowed_hosts
+        eff_lab_nets = self.config.local_lab_allowed_networks
 
         # Require explicit authorization scope; presence in asset_list.json is never authorization
         if not eff_domains and not eff_ips and not eff_lab:

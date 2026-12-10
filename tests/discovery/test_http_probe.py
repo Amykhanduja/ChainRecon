@@ -1,5 +1,6 @@
 import datetime
 import http.server
+import ipaddress
 import os
 import socket
 import ssl
@@ -12,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from backend.config import Config
+from backend.config import AppConfig
 from backend.discovery.http_probe import probe_http, _make_request
 
 
@@ -40,11 +41,14 @@ def _generate_test_certs(tmpdir: str):
             .not_valid_before(now - datetime.timedelta(days=1))
             .not_valid_after(now + datetime.timedelta(days=1))
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+
+            .add_extension(x509.KeyUsage(digital_signature=False,content_commitment=False,key_encipherment=False, data_encipherment=False,key_agreement=False,key_cert_sign=True,crl_sign=True,encipher_only=None,decipher_only=None,),critical=True,)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),critical=False,)
             .sign(key, hashes.SHA256())
         )
         return key, cert
 
-    def _make_leaf(ca_key, ca_cert, cn: str, san_dns: str, not_after=None, not_before=None):
+    def _make_leaf(ca_key, ca_cert, cn: str, san_entries, not_after=None, not_before=None):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
         nb = not_before or (now - datetime.timedelta(days=1))
@@ -58,9 +62,16 @@ def _generate_test_certs(tmpdir: str):
             .not_valid_before(nb)
             .not_valid_after(na)
             .add_extension(
-                x509.SubjectAlternativeName([x509.DNSName(san_dns)]),
+                x509.SubjectAlternativeName(san_entries),
                 critical=False,
             )
+            .add_extension(
+               x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                   ca_key.public_key()
+               ),
+               critical=False,
+            )
+
             .sign(ca_key, hashes.SHA256())
         )
         return key, cert
@@ -85,18 +96,24 @@ def _generate_test_certs(tmpdir: str):
 
     untrusted_ca_key, untrusted_ca_cert = _make_ca("Untrusted Root CA")
 
-    valid_key, valid_cert = _make_leaf(ca_key, ca_cert, "localhost", "localhost")
+    local_sans = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+        x509.IPAddress(ipaddress.IPv6Address("::1")),
+    ]
+
+    valid_key, valid_cert = _make_leaf(ca_key, ca_cert, "127.0.0.1", local_sans)
     valid_cert_path, valid_key_path = _write_pem_pair("valid_localhost", valid_key, valid_cert)
 
     untrusted_key, untrusted_cert = _make_leaf(
-        untrusted_ca_key, untrusted_ca_cert, "localhost", "localhost"
+        untrusted_ca_key, untrusted_ca_cert, "127.0.0.1", local_sans
     )
     untrusted_cert_path, untrusted_key_path = _write_pem_pair(
         "untrusted_localhost", untrusted_key, untrusted_cert
     )
 
     mismatch_key, mismatch_cert = _make_leaf(
-        ca_key, ca_cert, "other.example.com", "other.example.com"
+        ca_key, ca_cert, "other.example.com", [x509.DNSName("other.example.com")]
     )
     mismatch_cert_path, mismatch_key_path = _write_pem_pair(
         "mismatch", mismatch_key, mismatch_cert
@@ -105,8 +122,8 @@ def _generate_test_certs(tmpdir: str):
     expired_key, expired_cert = _make_leaf(
         ca_key,
         ca_cert,
-        "localhost",
-        "localhost",
+        "127.0.0.1",
+        local_sans,
         not_before=now - datetime.timedelta(days=2),
         not_after=now - datetime.timedelta(hours=1),
     )
@@ -253,7 +270,7 @@ class TestHttpIntegration(unittest.TestCase):
     # -----------------------------------------------------------------------
 
     def test_http_200_success(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 200)
@@ -261,27 +278,27 @@ class TestHttpIntegration(unittest.TestCase):
         self.assertEqual(res["protocol"], "http")
 
     def test_http_301_redirect_captured(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/301", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 301)
         self.assertEqual(res["redirect_location"], "/target")
 
     def test_http_302_redirect_captured(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/302", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 302)
         self.assertEqual(res["redirect_location"], "/target")
 
     def test_http_404_reachable(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/404", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 404)
 
     def test_http_405_bounded_get_fallback(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         # Server returns 405 on HEAD and 200 on GET; probe_http exercises bounded GET fallback
         res = _make_request(f"http://127.0.0.1:{self.http_port}/405", config=cfg)
         self.assertTrue(res["available"])
@@ -289,13 +306,13 @@ class TestHttpIntegration(unittest.TestCase):
         self.assertIn("TestServer/2.0-GET", res["server"])
 
     def test_http_500_reachable(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/500", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 500)
 
     def test_http_connection_refused(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request("http://127.0.0.1:1/", timeout=1, config=cfg)
         self.assertFalse(res["available"])
         self.assertEqual(res["error"], "connection_refused")
@@ -320,7 +337,7 @@ class TestHttpIntegration(unittest.TestCase):
         t.start()
 
         try:
-            cfg = Config(allow_local_lab=True)
+            cfg = AppConfig(allow_local_lab=True)
             res = _make_request(f"http://127.0.0.1:{hold_port}/", timeout=0.2, config=cfg)
             self.assertFalse(res["available"])
             self.assertEqual(res["error"], "connection_timeout")
@@ -334,25 +351,25 @@ class TestHttpIntegration(unittest.TestCase):
         self.assertEqual(res["error"], "scope_rejected")
 
     def test_authorized_loopback_with_local_lab(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 200)
 
     def test_blocked_metadata_destination_rejected(self):
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request("http://169.254.169.254/", config=cfg)
         self.assertFalse(res["available"])
         self.assertEqual(res["error"], "blocked_destination")
 
     def test_oversized_response_bounded(self):
-        cfg = Config(allow_local_lab=True, max_response_body_bytes=512)
+        cfg = AppConfig(allow_local_lab=True, max_response_body_bytes=512)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/oversized", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["status_code"], 200)
 
     def test_redirect_to_unauthorized_destination_rejected(self):
-        cfg = Config(allow_local_lab=True, follow_redirects=True)
+        cfg = AppConfig(allow_local_lab=True, follow_redirects=True)
         res = _make_request(f"http://127.0.0.1:{self.http_port}/redirect-unauth", config=cfg)
         self.assertFalse(res["available"])
         self.assertIn(res["error"], ("scope_rejected", "redirect_rejected"))
@@ -362,10 +379,10 @@ class TestHttpIntegration(unittest.TestCase):
     # -----------------------------------------------------------------------
 
     def test_https_valid_certificate_success(self):
-        # Test 1: Genuine TLS handshake with valid test certificate signed by trusted test CA
-        cfg = Config(allow_local_lab=True)
+        # Test 1: Genuine TLS handshake with valid test certificate signed by trusted test CA (IP SAN 127.0.0.1)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(
-            f"https://localhost:{self.https_valid_port}/",
+            f"https://127.0.0.1:{self.https_valid_port}/",
             cafile=self.certs["ca_cert"],
             config=cfg,
         )
@@ -376,9 +393,9 @@ class TestHttpIntegration(unittest.TestCase):
 
     def test_https_untrusted_certificate_fails(self):
         # Test 2: Server presents cert signed by untrusted CA -> TLS verification failure
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(
-            f"https://localhost:{self.https_untrusted_port}/",
+            f"https://127.0.0.1:{self.https_untrusted_port}/",
             cafile=self.certs["ca_cert"],
             config=cfg,
         )
@@ -386,10 +403,10 @@ class TestHttpIntegration(unittest.TestCase):
         self.assertEqual(res["error"], "tls_verification_failed")
 
     def test_https_hostname_mismatch_fails(self):
-        # Test 3: Certificate is for 'other.example.com' while request connects to 'localhost'
-        cfg = Config(allow_local_lab=True)
+        # Test 3: Certificate is for 'other.example.com' while request connects to '127.0.0.1'
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(
-            f"https://localhost:{self.https_mismatch_port}/",
+            f"https://127.0.0.1:{self.https_mismatch_port}/",
             cafile=self.certs["ca_cert"],
             config=cfg,
         )
@@ -398,9 +415,9 @@ class TestHttpIntegration(unittest.TestCase):
 
     def test_https_expired_certificate_fails(self):
         # Test 4: Certificate is expired -> classified as expired / verification failure
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = _make_request(
-            f"https://localhost:{self.https_expired_port}/",
+            f"https://127.0.0.1:{self.https_expired_port}/",
             cafile=self.certs["ca_cert"],
             config=cfg,
         )
@@ -410,7 +427,7 @@ class TestHttpIntegration(unittest.TestCase):
     def test_probe_http_https_first_and_http_fallback(self):
         # Test 5: HTTPS port is closed (port 1), but HTTP port is open and active
         # probe_http tries HTTPS first -> fails -> falls back to HTTP and succeeds
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = probe_http(f"127.0.0.1:{self.http_port}", config=cfg)
         self.assertTrue(res["available"])
         self.assertEqual(res["protocol"], "http")
@@ -420,9 +437,9 @@ class TestHttpIntegration(unittest.TestCase):
 
     def test_probe_http_tls_verification_failure_with_http_fallback(self):
         # Test 6: HTTPS has an untrusted certificate; separate probe against HTTP preserves TLS failure
-        cfg = Config(allow_local_lab=True)
+        cfg = AppConfig(allow_local_lab=True)
         res = probe_http(
-            f"localhost:{self.https_untrusted_port}",
+            f"127.0.0.1:{self.https_untrusted_port}",
             cafile=self.certs["ca_cert"],
             config=cfg,
         )

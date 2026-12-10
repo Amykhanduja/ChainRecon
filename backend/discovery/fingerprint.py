@@ -1,10 +1,10 @@
-import urllib.request
-import urllib.error
 import re
 import time
-from typing import Dict, List, Set, Any
+from typing import Dict, List, Set, Any, Optional
+from backend.config import AppConfig
 from backend.discovery.models import Asset
 from backend.logger import get_logger
+from backend.utils.http import safe_request
 
 logger = get_logger("discovery.fingerprint")
 
@@ -54,39 +54,37 @@ def analyze_web_response(headers: Dict[str, str], html_body: str) -> List[str]:
                 
     return sorted(list(detected))
 
-def _safe_fetch_web_content(url: str, timeout: int = 5) -> tuple[Dict[str, str], str]:
+def _safe_fetch_web_content(url: str, timeout: int = 5, config: Optional[AppConfig] = None) -> tuple[Dict[str, str], str]:
     """
-    Performs a safe, read-only GET request to fetch headers and body.
+    Performs a safe, read-only GET request to fetch headers and body using safe_request.
     Returns (headers_dict, html_body)
     """
-    req = urllib.request.Request(url, method="GET", headers={
-        "User-Agent": "ChainRecon-Discovery-Fingerprint/1.0",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-    })
-    
     headers: Dict[str, str] = {}
     html_body = ""
-    
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            # Safely extract headers (combining multiples like Set-Cookie is supported by HTTPMessage in Python, but we'll take string representation)
-            for k, v in response.getheaders():
-                # Append if multiple (e.g. Set-Cookie)
-                if k.lower() in headers:
-                    headers[k.lower()] += f"; {v}"
-                else:
-                    headers[k.lower()] = v
-                    
-            # Read safely up to 2MB to prevent memory exhaustion on huge files
-            body_bytes = response.read(2 * 1024 * 1024)
-            html_body = body_bytes.decode('utf-8', errors='ignore')
-            
+        response = safe_request(
+            url,
+            method="GET",
+            timeout=timeout,
+            max_body_size=2 * 1024 * 1024,
+            app_config=config,
+            headers={
+                "User-Agent": "ChainRecon-Discovery-Fingerprint/1.0",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            }
+        )
+
+        if response:
+            headers = response.get("headers", {})
+            html_body = response.get("body", "")
+
     except Exception as e:
         logger.debug(f"Failed to fetch content from {url}: {e}")
-        
+
     return headers, html_body
 
-def fingerprint_asset(asset: Asset) -> None:
+def fingerprint_asset(asset: Asset, config: Optional[AppConfig] = None) -> None:
     """
     Examines an asset's web availability and applies technology fingerprinting.
     Uses existing probe info, and makes a single safe GET request if necessary.
@@ -94,12 +92,12 @@ def fingerprint_asset(asset: Asset) -> None:
     """
     if not asset.web or not asset.web.get("available") or not asset.web.get("url"):
         return
-        
+
     url = asset.web.get("url")
-    
+
     # Fetch content
     logger.debug(f"Fingerprinting {url}")
-    headers, html_body = _safe_fetch_web_content(url)
+    headers, html_body = _safe_fetch_web_content(url, config=config)
     
     # If the GET request failed completely, we can still fall back to the HEAD info 
     # captured during the initial http probe.

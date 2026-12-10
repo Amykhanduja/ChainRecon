@@ -1,40 +1,209 @@
 import sys
 import os
+import argparse
 
 # Ensure backend module can be imported properly
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+from backend.config import AppConfig, LOCAL_LAB_ALLOWED_HOSTS, LOCAL_LAB_ALLOWED_NETWORKS
 from backend.discovery.discovery import AssetDiscovery
 from backend.discovery.output import save_assets
 from backend.logger import get_logger
 
 logger = get_logger("chainrecon.main")
 
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments for ChainRecon."""
+    parser = argparse.ArgumentParser(
+        description="ChainRecon - Automated Attack-Chain Discovery Platform",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Run against a target domain with explicit authorization
+  python -m backend.main --target example.com --authorized-domains example.com
+
+  # Run with a configuration file
+  python -m backend.main --config config.json
+
+  # Run in local-lab mode against localhost
+  python -m backend.main --target localhost --local-lab
+
+  # Run with authorized IPs
+  python -m backend.main --target 192.168.1.100 --authorized-ips 192.168.1.0/24 --local-lab
+        """
+    )
+
+    # Target configuration
+    parser.add_argument(
+        "--target", "-t",
+        type=str,
+        help="Target domain, hostname, or IP address to assess (required unless --config is used)"
+    )
+
+    # Scope authorization
+    parser.add_argument(
+        "--authorized-domains", "-d",
+        type=str,
+        nargs="+",
+        default=[],
+        help="Explicitly authorized target domains (e.g., example.com). Can specify multiple."
+    )
+
+    parser.add_argument(
+        "--authorized-ips", "-i",
+        type=str,
+        nargs="+",
+        default=[],
+        help="Explicitly authorized target IP addresses or CIDR ranges (e.g., 192.168.1.0/24). Can specify multiple."
+    )
+
+    # Local lab mode
+    parser.add_argument(
+        "--local-lab", "-L",
+        action="store_true",
+        help="Enable local-lab mode (permits loopback/::1 and configured local networks only)"
+    )
+
+    parser.add_argument(
+        "--local-lab-networks",
+        type=str,
+        nargs="+",
+        default=[],
+        help="Additional CIDR networks to allow in local-lab mode (default: loopback only)"
+    )
+
+    # Configuration file
+    parser.add_argument(
+        "--config", "-c",
+        type=str,
+        help="Path to JSON configuration file (overrides other arguments if provided)"
+    )
+
+    # Output paths
+    parser.add_argument(
+        "--assets-output",
+        type=str,
+        help="Output path for asset_list.json (default: data/assets/asset_list.json)"
+    )
+
+    parser.add_argument(
+        "--findings-output",
+        type=str,
+        help="Output path for findings.json (default: data/findings/findings.json)"
+    )
+
+    # Tool paths
+    parser.add_argument(
+        "--subfinder-path",
+        type=str,
+        help="Path to subfinder binary"
+    )
+
+    parser.add_argument(
+        "--nmap-path",
+        type=str,
+        help="Path to nmap binary"
+    )
+
+    # Logging
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        default="INFO",
+        help="Logging level (default: INFO)"
+    )
+
+    return parser.parse_args()
+
+
+def build_config(args: argparse.Namespace) -> AppConfig:
+    """Build AppConfig from command-line arguments or config file."""
+    if args.config:
+        # Load from config file
+        logger.info(f"Loading configuration from {args.config}")
+        config = AppConfig.from_file(args.config)
+    else:
+        # Build from command-line arguments
+        if not args.target:
+            raise ValueError("Target domain is required (use --target or --config)")
+
+        # Prepare local lab networks
+        local_lab_networks = list(LOCAL_LAB_ALLOWED_NETWORKS)
+        if args.local_lab_networks:
+            local_lab_networks.extend(args.local_lab_networks)
+
+        config = AppConfig(
+            target_domain=args.target,
+            authorized_domains=tuple(args.authorized_domains),
+            authorized_ips=tuple(args.authorized_ips),
+            allow_local_lab=args.local_lab,
+            local_lab_allowed_networks=tuple(local_lab_networks),
+            log_level=args.log_level,
+        )
+
+        if args.subfinder_path:
+            config.subfinder_path = args.subfinder_path
+        if args.nmap_path:
+            config.nmap_path = args.nmap_path
+        if args.assets_output:
+            config.assets_output = args.assets_output
+        if args.findings_output:
+            config.findings_output = args.findings_output
+
+    return config
+
+
 def main():
+    args = parse_args()
+
+    logger = get_logger("chainrecon.main")
+    logger.setLevel(args.log_level)
+
     logger.info("ChainRecon - Starting up...")
-    
-    # 1. Asset Discovery Stage
-    target_domain = "localhost"
-    output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data', 'assets', 'asset_list.json'))
-    
-    discovery_engine = AssetDiscovery(target_domain)
-    discovered_assets = discovery_engine.run_discovery()
-    
-    save_assets(discovered_assets, output_file)
-    
-    logger.info("Stage 1 - Asset Discovery Complete.")
-    
-    # 2. Misconfiguration Scanner Stage
-    findings_output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data', 'findings', 'findings.json'))
-    
-    from backend.scanner.scanner import MisconfigurationScanner
-    from backend.scanner.output import save_findings
-    
-    scanner = MisconfigurationScanner(output_file)
-    findings = scanner.run_scan()
-    save_findings(findings, len(discovered_assets), findings_output_file)
-    
-    logger.info("Stage 2 - Misconfiguration Scanner Complete.")
+
+    try:
+        # Build and validate configuration
+        config = build_config(args)
+        logger.info(f"Target domain: {config.target_domain}")
+        logger.info(f"Authorized domains: {config.authorized_domains}")
+        logger.info(f"Authorized IPs: {config.authorized_ips}")
+        logger.info(f"Local lab mode: {config.allow_local_lab}")
+
+        # 1. Asset Discovery Stage
+        output_file = config.assets_output
+        if not os.path.isabs(output_file):
+            output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', output_file))
+
+        discovery_engine = AssetDiscovery(config.target_domain, config=config)
+        discovered_assets = discovery_engine.run_discovery()
+
+        save_assets(discovered_assets, output_file)
+
+        logger.info("Stage 1 - Asset Discovery Complete.")
+
+        # 2. Misconfiguration Scanner Stage
+        findings_output_file = config.findings_output
+        if not os.path.isabs(findings_output_file):
+            findings_output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', findings_output_file))
+
+        from backend.scanner.scanner import MisconfigurationScanner
+        from backend.scanner.output import save_findings
+
+        scanner = MisconfigurationScanner(output_file, config=config)
+        findings = scanner.run_scan()
+        save_findings(findings, len(discovered_assets), findings_output_file)
+
+        logger.info("Stage 2 - Misconfiguration Scanner Complete.")
+
+    except ValueError as e:
+        logger.error(f"Configuration error: {e}")
+        sys.exit(1)
+    except Exception as e:
+        logger.error(f"Unexpected error: {e}", exc_info=True)
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

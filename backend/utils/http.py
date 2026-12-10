@@ -37,6 +37,7 @@ from contextlib import contextmanager
 import contextvars
 import http.client
 import ipaddress
+import math
 import re
 import socket
 import ssl
@@ -62,6 +63,22 @@ _SCOPED_POLICY_CTX: contextvars.ContextVar[Optional[Dict[str, Any]]] = (
 )
 
 
+def _normalize_scope_iterable(value: Any, field_name: str) -> Tuple[str, ...]:
+    """
+    Validates that a scope collection is a list, tuple, set, or frozenset of
+    non-empty strings (never str, bytes, or dict) and returns it as a tuple.
+    """
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise ValueError(
+            f"{field_name} must be a list, tuple, set, or frozenset of strings, got {type(value).__name__}."
+        )
+    items = tuple(value)
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field_name} must contain only non-empty strings.")
+    return items
+
+
 @contextmanager
 def scoped_request_policy(
     *,
@@ -74,19 +91,34 @@ def scoped_request_policy(
     """
     Context manager that binds per-run scope parameters for safe_request()
     without mutating module-global attributes in backend.config.
+
+    Validates all supplied arguments strictly (including rejecting non-bool
+    values for allow_local_lab) before updating the context variable.
     """
     current = _SCOPED_POLICY_CTX.get() or {}
     updated = dict(current)
     if authorized_domains is not None:
-        updated["authorized_domains"] = tuple(authorized_domains)
+        updated["authorized_domains"] = _normalize_scope_iterable(
+            authorized_domains, "authorized_domains"
+        )
     if authorized_ips is not None:
-        updated["authorized_ips"] = tuple(authorized_ips)
+        updated["authorized_ips"] = _normalize_scope_iterable(
+            authorized_ips, "authorized_ips"
+        )
     if allow_local_lab is not None:
-        updated["allow_local_lab"] = bool(allow_local_lab)
+        if not isinstance(allow_local_lab, bool):
+            raise ValueError(
+                f"allow_local_lab must be a boolean, got {type(allow_local_lab).__name__}."
+            )
+        updated["allow_local_lab"] = allow_local_lab
     if local_lab_hosts is not None:
-        updated["local_lab_hosts"] = tuple(local_lab_hosts)
+        updated["local_lab_hosts"] = _normalize_scope_iterable(
+            local_lab_hosts, "local_lab_hosts"
+        )
     if local_lab_networks is not None:
-        updated["local_lab_networks"] = tuple(local_lab_networks)
+        updated["local_lab_networks"] = _normalize_scope_iterable(
+            local_lab_networks, "local_lab_networks"
+        )
 
     token = _SCOPED_POLICY_CTX.set(updated)
     try:
@@ -243,14 +275,17 @@ def parse_and_validate_url(
     except ValueError:
         return None
 
-    allowed_schemes = {
-        s.lower()
-        for s in (
-            permitted_schemes
-            if permitted_schemes is not None
-            else config.PERMITTED_SCHEMES
-        )
-    }
+    base_schemes = {s.lower() for s in config.PERMITTED_SCHEMES}
+    if permitted_schemes is not None:
+        try:
+            norm_schemes = _normalize_scope_iterable(permitted_schemes, "permitted_schemes")
+        except ValueError:
+            return None
+        allowed_schemes = {s.strip().lower() for s in norm_schemes}
+        if not allowed_schemes or not allowed_schemes.issubset(base_schemes):
+            return None
+    else:
+        allowed_schemes = base_schemes
     scheme = (parsed.scheme or "").lower()
     if not scheme or scheme not in allowed_schemes:
         return None
@@ -345,29 +380,39 @@ def validate_request_headers(
     headers: Optional[Dict[str, str]],
     *,
     allow_custom_user_agent: Optional[bool] = None,
+    default_user_agent: Optional[str] = None,
 ) -> Optional[Dict[str, str]]:
     """
     Validates caller-supplied HTTP request headers:
     - Enforces RFC 9110 token syntax on header names.
     - Rejects control characters (0x00-0x1F, 0x7F) in header values.
     - Rejects caller-supplied 'Host' headers to prevent destination identity spoofing.
-    - Preserves config.USER_AGENT unless allow_custom_user_agent (or
-      config.ALLOW_CUSTOM_USER_AGENT) is explicitly True.
+    - Preserves default_user_agent (or config.USER_AGENT) unless
+      allow_custom_user_agent (or config.ALLOW_CUSTOM_USER_AGENT) is explicitly True.
 
     Returns a validated headers dict including 'User-Agent', or None if invalid.
     """
-    validated: Dict[str, str] = {"User-Agent": config.USER_AGENT}
-    if headers is None:
-        return validated
-
-    if not isinstance(headers, dict):
+    eff_default_ua = config.USER_AGENT if default_user_agent is None else default_user_agent
+    if not isinstance(eff_default_ua, str) or not eff_default_ua.strip():
         return None
+    for ch in eff_default_ua:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            return None
 
     eff_allow_ua = (
         config.ALLOW_CUSTOM_USER_AGENT
         if allow_custom_user_agent is None
         else allow_custom_user_agent
     )
+    if not isinstance(eff_allow_ua, bool):
+        return None
+
+    validated: Dict[str, str] = {"User-Agent": eff_default_ua.strip()}
+    if headers is None:
+        return validated
+
+    if not isinstance(headers, dict):
+        return None
 
     for hk, hv in headers.items():
         if not isinstance(hk, str) or not isinstance(hv, str):
@@ -444,6 +489,9 @@ def is_host_in_scope(
         ):
             return False
 
+    if allow_local_lab is not None and not isinstance(allow_local_lab, bool):
+        return False
+
     eff_domains = _resolve_scope_param(
         "authorized_domains", authorized_domains, config.AUTHORIZED_DOMAINS
     )
@@ -461,6 +509,16 @@ def is_host_in_scope(
         local_lab_networks,
         config.LOCAL_LAB_ALLOWED_NETWORKS,
     )
+
+    if not isinstance(eff_lab, bool):
+        return False
+    try:
+        eff_domains = _normalize_scope_iterable(eff_domains, "authorized_domains")
+        eff_ips = _normalize_scope_iterable(eff_ips, "authorized_ips")
+        eff_lab_hosts = _normalize_scope_iterable(eff_lab_hosts, "local_lab_hosts")
+        eff_lab_nets = _normalize_scope_iterable(eff_lab_nets, "local_lab_networks")
+    except ValueError:
+        return False
 
     ip_obj = _try_parse_ip(host)
     if ip_obj is not None:
@@ -568,16 +626,24 @@ def is_ip_permitted(
     if ip_obj is None:
         return False
 
+    if allow_local_lab is not None and not isinstance(allow_local_lab, bool):
+        return False
+
     eff_lab = _resolve_scope_param(
         "allow_local_lab", allow_local_lab, config.ALLOW_LOCAL_LAB
     )
-    eff_lab_nets = list(
-        _resolve_scope_param(
-            "local_lab_networks",
-            local_lab_networks,
-            config.LOCAL_LAB_ALLOWED_NETWORKS,
-        )
+    if not isinstance(eff_lab, bool):
+        return False
+
+    raw_lab_nets = _resolve_scope_param(
+        "local_lab_networks",
+        local_lab_networks,
+        config.LOCAL_LAB_ALLOWED_NETWORKS,
     )
+    try:
+        eff_lab_nets = list(_normalize_scope_iterable(raw_lab_nets, "local_lab_networks"))
+    except ValueError:
+        return False
 
     # Step 1: Unconditional block check on all candidate representations
     if _is_unconditionally_blocked_ip(ip_obj):
@@ -632,6 +698,8 @@ def resolve_and_validate_host(
     Returns a non-empty list of validated IP strings if and only if resolution
     succeeds and all resolved addresses are permitted; otherwise returns None.
     """
+    if allow_local_lab is not None and not isinstance(allow_local_lab, bool):
+        return None
     norm_host = normalize_host(hostname)
     if not norm_host:
         return None
@@ -886,11 +954,32 @@ def safe_request(
     follow_redirects: Optional[bool] = None,
     max_redirects: Optional[int] = None,
     cafile: Optional[str] = None,
+    is_provider_request: bool = False,
     **extra_kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
     """
     Performs a scope-validated, SSRF-hardened, TLS-verified, non-destructive
     HTTP/HTTPS request.
+
+    Policy Precedence:
+    - Without app_config: explicit request parameters > scoped_request_policy
+      context > module-level defaults in backend.config.
+    - With app_config: AppConfig is validated upfront and overrides both
+      scoped_request_policy and module-level defaults. Explicit request
+      parameters may narrow AppConfig limits/scope (e.g., tighter timeout,
+      smaller max_body_size, disabling redirects, subset of scope) and must
+      never widen AppConfig security boundaries.
+
+    Provider Request Mode (is_provider_request=True):
+    When enabled, target authorization uses the AppConfig's
+    authorized_provider_domains instead of authorized_domains/authorized_ips.
+    This allows OSINT providers (crt.sh, web.archive.org) to be explicitly
+    authorized separately from target assessment scope.
+
+    Redirect behavior for provider requests:
+    - Redirects are followed only within the provider's authorized domain set.
+    - Cross-domain redirects from a provider endpoint are rejected.
+    - The redirect target must also be authorized as a provider domain.
 
     Response Dictionary Format (when a response is received):
         {
@@ -906,6 +995,7 @@ def safe_request(
     # Accept either app_config or config keyword argument
     effective_cfg = app_config if app_config is not None else extra_kwargs.pop("config", None)
     detailed_error = extra_kwargs.pop("detailed_error", False)
+    is_provider = is_provider_request
 
     def _fail(category: str, detail: str) -> Optional[Dict[str, Any]]:
         logger.debug(f"{category}: {detail}")
@@ -922,42 +1012,130 @@ def safe_request(
             }
         return None
 
+    # Validate explicit AppConfig at the request boundary before DNS or sockets
     if effective_cfg is not None:
-        if authorized_domains is None and hasattr(effective_cfg, "authorized_domains"):
-            authorized_domains = effective_cfg.authorized_domains
-        if authorized_ips is None and hasattr(effective_cfg, "authorized_ips"):
-            authorized_ips = effective_cfg.authorized_ips
-        if allow_local_lab is None and hasattr(effective_cfg, "allow_local_lab"):
-            allow_local_lab = effective_cfg.allow_local_lab
-        if local_lab_hosts is None and hasattr(effective_cfg, "local_lab_allowed_hosts"):
-            local_lab_hosts = effective_cfg.local_lab_allowed_hosts
-        if local_lab_networks is None and hasattr(effective_cfg, "local_lab_allowed_networks"):
-            local_lab_networks = effective_cfg.local_lab_allowed_networks
-        if timeout is None and hasattr(effective_cfg, "http_timeout"):
-            timeout = effective_cfg.http_timeout
-        if max_body_size is None and hasattr(effective_cfg, "max_response_body_bytes"):
-            max_body_size = effective_cfg.max_response_body_bytes
-        if follow_redirects is None and hasattr(effective_cfg, "follow_redirects"):
-            follow_redirects = effective_cfg.follow_redirects
-        if max_redirects is None and hasattr(effective_cfg, "max_redirects"):
-            max_redirects = effective_cfg.max_redirects
+        if not isinstance(effective_cfg, config.AppConfig):
+            return _fail(
+                "invalid_configuration",
+                f"Rejected request due to invalid AppConfig type: {type(effective_cfg).__name__}.",
+            )
+        try:
+            effective_cfg.validate()
+        except (ValueError, TypeError, AttributeError) as e:
+            return _fail(
+                "invalid_configuration",
+                f"Rejected request due to invalid AppConfig: {e}",
+            )
 
-    eff_timeout = config.HTTP_TIMEOUT if timeout is None else timeout
-    eff_max_body = (
-        config.MAX_RESPONSE_BODY_BYTES if max_body_size is None else max_body_size
-    )
-    eff_follow_redirects = (
-        config.FOLLOW_REDIRECTS_DEFAULT
-        if follow_redirects is None
-        else follow_redirects
-    )
-    eff_max_redirects = (
-        config.MAX_REDIRECTS if max_redirects is None else max_redirects
-    )
+    # Validate explicit scalar/collection overrides strictly before applying precedence
+    if allow_local_lab is not None and not isinstance(allow_local_lab, bool):
+        return _fail(
+            "invalid_configuration",
+            "Rejected request due to non-boolean allow_local_lab value.",
+        )
+
+    if not isinstance(is_provider, bool):
+        return _fail(
+            "invalid_configuration",
+            "Rejected request due to non-boolean is_provider_request value.",
+        )
+
+    # Provider requests MUST have an explicit valid AppConfig with authorized_provider_domains
+    if is_provider and effective_cfg is None:
+        return _fail(
+            "invalid_configuration",
+            "Rejected provider request: is_provider_request=True requires an explicit valid AppConfig with authorized_provider_domains.",
+        )
+
+    explicit_domains: Optional[Tuple[str, ...]] = None
+    explicit_ips: Optional[Tuple[str, ...]] = None
+    explicit_lab_hosts: Optional[Tuple[str, ...]] = None
+    explicit_lab_nets: Optional[Tuple[str, ...]] = None
+    try:
+        if authorized_domains is not None:
+            explicit_domains = _normalize_scope_iterable(authorized_domains, "authorized_domains")
+        if authorized_ips is not None:
+            explicit_ips = _normalize_scope_iterable(authorized_ips, "authorized_ips")
+        if local_lab_hosts is not None:
+            explicit_lab_hosts = _normalize_scope_iterable(local_lab_hosts, "local_lab_hosts")
+        if local_lab_networks is not None:
+            explicit_lab_nets = _normalize_scope_iterable(local_lab_networks, "local_lab_networks")
+    except ValueError as e:
+        return _fail("invalid_configuration", f"Rejected request due to invalid scope configuration: {e}")
+
+    if timeout is not None and (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        return _fail("invalid_configuration", "Rejected request due to invalid timeout configuration.")
+
+    if max_body_size is not None and (
+        isinstance(max_body_size, bool)
+        or not isinstance(max_body_size, int)
+        or max_body_size < 0
+    ):
+        return _fail("invalid_configuration", "Rejected request due to invalid max_body_size configuration.")
+
+    if follow_redirects is not None and not isinstance(follow_redirects, bool):
+        return _fail("invalid_configuration", "Rejected request due to non-boolean follow_redirects value.")
+
+    if max_redirects is not None and (
+        isinstance(max_redirects, bool)
+        or not isinstance(max_redirects, int)
+        or max_redirects < 0
+        or max_redirects > config.MAX_REDIRECTS_UPPER_BOUND
+    ):
+        return _fail("invalid_configuration", "Rejected request due to invalid max_redirects configuration.")
+
+    if effective_cfg is not None:
+        eff_timeout = (
+            effective_cfg.http_timeout
+            if timeout is None
+            else min(effective_cfg.http_timeout, timeout)
+        )
+        eff_max_body = (
+            effective_cfg.max_response_body_bytes
+            if max_body_size is None
+            else min(effective_cfg.max_response_body_bytes, max_body_size)
+        )
+        eff_follow_redirects = (
+            effective_cfg.follow_redirects
+            if follow_redirects is None
+            else (effective_cfg.follow_redirects and follow_redirects)
+        )
+        eff_max_redirects = (
+            effective_cfg.max_redirects
+            if max_redirects is None
+            else min(effective_cfg.max_redirects, max_redirects)
+        )
+        eff_permitted_schemes = effective_cfg.permitted_schemes
+        eff_permitted_methods = effective_cfg.permitted_http_methods
+        eff_user_agent = effective_cfg.user_agent
+        eff_allow_custom_ua = effective_cfg.allow_custom_user_agent
+    else:
+        eff_timeout = config.HTTP_TIMEOUT if timeout is None else timeout
+        eff_max_body = (
+            config.MAX_RESPONSE_BODY_BYTES if max_body_size is None else max_body_size
+        )
+        eff_follow_redirects = (
+            config.FOLLOW_REDIRECTS_DEFAULT
+            if follow_redirects is None
+            else follow_redirects
+        )
+        eff_max_redirects = (
+            config.MAX_REDIRECTS if max_redirects is None else max_redirects
+        )
+        eff_permitted_schemes = config.PERMITTED_SCHEMES
+        eff_permitted_methods = config.PERMITTED_HTTP_METHODS
+        eff_user_agent = config.USER_AGENT
+        eff_allow_custom_ua = config.ALLOW_CUSTOM_USER_AGENT
 
     if (
         isinstance(eff_timeout, bool)
         or not isinstance(eff_timeout, (int, float))
+        or not math.isfinite(eff_timeout)
         or eff_timeout <= 0
     ):
         return _fail("invalid_configuration", "Rejected request due to invalid timeout configuration.")
@@ -983,13 +1161,32 @@ def safe_request(
     if not isinstance(method, str) or not method.strip():
         return _fail("invalid_configuration", "HTTP method must be a non-empty string.")
     current_method = method.strip().upper()
-    if current_method not in {m.upper() for m in config.PERMITTED_HTTP_METHODS}:
+    allowed_base_methods = {m.upper() for m in config.PERMITTED_HTTP_METHODS}
+    allowed_cfg_methods = {m.strip().upper() for m in eff_permitted_methods if isinstance(m, str) and m.strip()}
+    if not allowed_cfg_methods or not allowed_cfg_methods.issubset(allowed_base_methods):
+        return _fail("invalid_configuration", "Rejected request due to invalid permitted_http_methods configuration.")
+    if current_method not in allowed_cfg_methods:
         return _fail("invalid_configuration", f"Rejected disallowed HTTP method: {current_method}")
 
     # Validate caller-supplied headers before making any network calls
-    req_headers = validate_request_headers(headers)
+    req_headers = validate_request_headers(
+        headers,
+        allow_custom_user_agent=eff_allow_custom_ua,
+        default_user_agent=eff_user_agent,
+    )
     if req_headers is None:
         return _fail("invalid_configuration", "Rejected request due to invalid caller-supplied headers.")
+
+    has_explicit_scope = any(
+        p is not None
+        for p in (
+            explicit_domains,
+            explicit_ips,
+            allow_local_lab,
+            explicit_lab_hosts,
+            explicit_lab_nets,
+        )
+    )
 
     current_url = url
     redirects_followed = 0
@@ -998,7 +1195,9 @@ def safe_request(
         safe_log_url = _sanitize_url_for_log(current_url)
 
         # 1. Validate URL syntax, scheme, credentials, port, and hostname
-        parsed_target = parse_and_validate_url(current_url)
+        parsed_target = parse_and_validate_url(
+            current_url, permitted_schemes=eff_permitted_schemes
+        )
         if parsed_target is None:
             return _fail("invalid_url", f"Rejected invalid or disallowed URL: {safe_log_url}")
 
@@ -1008,14 +1207,101 @@ def safe_request(
         normalized_url = parsed_target["normalized_url"]
 
         # 2. Enforce authorized target scope
-        if not is_host_in_scope(
-            hostname,
-            authorized_domains=authorized_domains,
-            authorized_ips=authorized_ips,
-            allow_local_lab=allow_local_lab,
-            local_lab_hosts=local_lab_hosts,
-            local_lab_networks=local_lab_networks,
-        ):
+        if effective_cfg is not None:
+            if is_provider:
+                # Provider mode: authorize against authorized_provider_domains only
+                # local_lab and authorized_ips are NOT used for provider requests
+                if not effective_cfg.authorized_provider_domains:
+                    return _fail(
+                        "scope_rejected",
+                        "Rejected provider request: AppConfig has no authorized_provider_domains configured.",
+                    )
+                in_scope = is_host_in_scope(
+                    hostname,
+                    authorized_domains=effective_cfg.authorized_provider_domains,
+                    authorized_ips=(),  # Provider domains don't use IP authorization
+                    allow_local_lab=False,
+                    local_lab_hosts=(),
+                    local_lab_networks=(),
+                )
+                # Explicit provider domains can narrow scope
+                if in_scope and explicit_domains is not None:
+                    in_scope = is_host_in_scope(
+                        hostname,
+                        authorized_domains=explicit_domains,
+                        authorized_ips=(),
+                        allow_local_lab=False,
+                        local_lab_hosts=(),
+                        local_lab_networks=(),
+                    )
+            else:
+                # Normal target mode
+                in_scope = is_host_in_scope(
+                    hostname,
+                    authorized_domains=effective_cfg.authorized_domains,
+                    authorized_ips=effective_cfg.authorized_ips,
+                    allow_local_lab=effective_cfg.allow_local_lab,
+                    local_lab_hosts=effective_cfg.local_lab_allowed_hosts,
+                    local_lab_networks=effective_cfg.local_lab_allowed_networks,
+                )
+                if in_scope and has_explicit_scope:
+                    exp_domains = (
+                        explicit_domains
+                        if explicit_domains is not None
+                        else (
+                            ()
+                            if (explicit_ips is not None or explicit_lab_hosts is not None)
+                            else effective_cfg.authorized_domains
+                        )
+                    )
+                    exp_ips = (
+                        explicit_ips
+                        if explicit_ips is not None
+                        else (
+                            ()
+                            if (explicit_domains is not None or explicit_lab_hosts is not None)
+                            else effective_cfg.authorized_ips
+                        )
+                    )
+                    exp_lab = (
+                        (effective_cfg.allow_local_lab and allow_local_lab)
+                        if allow_local_lab is not None
+                        else effective_cfg.allow_local_lab
+                    )
+                    exp_lab_hosts = (
+                        explicit_lab_hosts
+                        if explicit_lab_hosts is not None
+                        else (
+                            ()
+                            if (explicit_domains is not None or explicit_ips is not None)
+                            else effective_cfg.local_lab_allowed_hosts
+                        )
+                    )
+                    exp_lab_nets = (
+                        explicit_lab_nets
+                        if explicit_lab_nets is not None
+                        else effective_cfg.local_lab_allowed_networks
+                    )
+                    in_scope = is_host_in_scope(
+                        hostname,
+                        authorized_domains=exp_domains,
+                        authorized_ips=exp_ips,
+                        allow_local_lab=exp_lab,
+                        local_lab_hosts=exp_lab_hosts,
+                        local_lab_networks=exp_lab_nets,
+                    )
+        else:
+            # No AppConfig: use explicit parameters only (non-provider mode)
+            in_scope = is_host_in_scope(
+                hostname,
+                authorized_domains=explicit_domains,
+                authorized_ips=explicit_ips,
+                allow_local_lab=allow_local_lab,
+                local_lab_hosts=explicit_lab_hosts,
+                local_lab_networks=explicit_lab_nets,
+            )
+
+        if not in_scope:
             # Check if it was an unconditionally blocked destination (host or IP)
             is_blocked = False
             for blocked in config.ALWAYS_BLOCKED_HOSTS:
@@ -1041,12 +1327,43 @@ def safe_request(
             )
 
         # 3. Resolve DNS and validate ALL resulting destination IP addresses
-        validated_ips = resolve_and_validate_host(
-            hostname,
-            port,
-            allow_local_lab=allow_local_lab,
-            local_lab_networks=local_lab_networks,
-        )
+        if is_provider:
+            # Provider mode must never resolve to loopback or private networks,
+            # regardless of AppConfig local-lab settings or explicit overrides.
+            validated_ips = resolve_and_validate_host(
+                hostname,
+                port,
+                allow_local_lab=False,
+                local_lab_networks=(),
+            )
+        elif effective_cfg is not None:
+            eff_resolve_lab = (
+                (effective_cfg.allow_local_lab and allow_local_lab)
+                if allow_local_lab is not None
+                else effective_cfg.allow_local_lab
+            )
+            validated_ips = resolve_and_validate_host(
+                hostname,
+                port,
+                allow_local_lab=eff_resolve_lab,
+                local_lab_networks=effective_cfg.local_lab_allowed_networks,
+            )
+            if validated_ips and explicit_lab_nets is not None:
+                exp_validated_ips = resolve_and_validate_host(
+                    hostname,
+                    port,
+                    allow_local_lab=eff_resolve_lab,
+                    local_lab_networks=explicit_lab_nets,
+                )
+                if not exp_validated_ips:
+                    validated_ips = None
+        else:
+            validated_ips = resolve_and_validate_host(
+                hostname,
+                port,
+                allow_local_lab=allow_local_lab,
+                local_lab_networks=explicit_lab_nets,
+            )
         if not validated_ips:
             try:
                 addr_info = socket.getaddrinfo(
@@ -1165,6 +1482,7 @@ def safe_request(
         # 5. Handle 3xx redirects safely
         if result["status_code"] in _REDIRECT_STATUS_CODES:
             location_values = result["multi_headers"].get("location", [])
+            logger.debug(f"Redirect handling: status={result['status_code']}, follow_redirects={eff_follow_redirects}, location_values={location_values}")
             if len(location_values) > 1:
                 return _fail(
                     "redirect_rejected",
@@ -1172,9 +1490,11 @@ def safe_request(
                 )
 
             if not eff_follow_redirects:
+                logger.debug("Not following redirects (eff_follow_redirects=False)")
                 return result
 
             if not location_values:
+                logger.debug("No Location header in redirect response")
                 return result
 
             raw_location = location_values[0]
@@ -1195,7 +1515,9 @@ def safe_request(
 
             # Resolve relative redirect Location against the current normalized URL
             next_url = urllib.parse.urljoin(normalized_url, raw_location.strip())
-            next_parsed = parse_and_validate_url(next_url)
+            next_parsed = parse_and_validate_url(
+                next_url, permitted_schemes=eff_permitted_schemes
+            )
             if next_parsed is None:
                 return _fail("redirect_rejected", f"Rejected invalid redirect target from {safe_log_url}")
 
@@ -1206,12 +1528,40 @@ def safe_request(
                     f"Rejected HTTPS-to-HTTP downgrade redirect from {safe_log_url}",
                 )
 
+            # Provider-mode redirect authorization: redirect target must also be a provider domain
+            if is_provider and effective_cfg is not None:
+                next_hostname = next_parsed["hostname"]
+                # Provider redirects MUST stay on the same host by default (same-host policy)
+                # This prevents open redirects from provider endpoints to other authorized providers
+                if next_hostname != hostname:
+                    return _fail(
+                        "redirect_rejected",
+                        f"Rejected cross-host redirect from provider {hostname} to {next_hostname}. Provider redirects must remain on the same host.",
+                    )
+                # Also verify the redirect target is in authorized_provider_domains (defense in depth)
+                provider_in_scope = is_host_in_scope(
+                    next_hostname,
+                    authorized_domains=effective_cfg.authorized_provider_domains,
+                    authorized_ips=(),
+                    allow_local_lab=False,
+                    local_lab_hosts=(),
+                    local_lab_networks=(),
+                )
+                if not provider_in_scope:
+                    return _fail(
+                        "redirect_rejected",
+                        f"Rejected cross-domain redirect from provider {hostname} to unauthorized host {next_hostname}",
+                    )
+
+            logger.debug(f"Following redirect from {safe_log_url} to {next_url} (redirect #{redirects_followed + 1})")
+
             redirects_followed += 1
             if result["status_code"] in (301, 302, 303) and current_method not in (
                 "GET",
                 "HEAD",
             ):
                 current_method = "GET"
+            logger.debug(f"Updated current_url to: {next_url}")
             current_url = next_url
             continue
 

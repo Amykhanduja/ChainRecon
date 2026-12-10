@@ -7,6 +7,7 @@ import threading
 import unittest
 
 from backend import config
+from backend.config import AppConfig
 from backend.scanner.checks.directory_listing import check_directory_listing
 from backend.scanner.checks.exposed_env import check_exposed_env
 from backend.scanner.checks.exposed_git import check_exposed_git
@@ -251,7 +252,11 @@ class TestScanner(unittest.TestCase):
             with open(asset_path, "w", encoding="utf-8") as f:
                 json.dump(raw_assets, f)
 
-            scanner = MisconfigurationScanner(asset_path, allow_local_lab=True)
+            scanner_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            scanner = MisconfigurationScanner(asset_path, config=scanner_config)
             findings = scanner.run_scan()
 
         self.assertEqual(len(findings), 5)
@@ -275,9 +280,13 @@ class TestScanner(unittest.TestCase):
     # Input Validation Tests (Missing file, Invalid JSON, Bad Schema)
     # ------------------------------------------------------------------
     def test_load_assets_missing_file(self):
+        scanner_config = AppConfig(
+            target_domain="test.com",
+            authorized_domains=("test.com",),
+        )
         scanner = MisconfigurationScanner(
             "/nonexistent/path/to/asset_list.json",
-            authorized_domains=("test.com",),
+            config=scanner_config,
         )
         self.assertEqual(scanner.load_assets(), [])
         self.assertEqual(scanner.run_scan(), [])
@@ -288,8 +297,12 @@ class TestScanner(unittest.TestCase):
             with open(bad_json_path, "w", encoding="utf-8") as f:
                 f.write("{corrupted json: [1, 2")
 
+            scanner_config = AppConfig(
+                target_domain="test.com",
+                authorized_domains=("test.com",),
+            )
             scanner = MisconfigurationScanner(
-                bad_json_path, authorized_domains=("test.com",)
+                bad_json_path, config=scanner_config
             )
             self.assertEqual(scanner.load_assets(), [])
             self.assertEqual(scanner.run_scan(), [])
@@ -300,7 +313,11 @@ class TestScanner(unittest.TestCase):
                 path = os.path.join(tmpdir, f"root_{idx}.json")
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(payload)
-                scanner = MisconfigurationScanner(path)
+                scanner_config = AppConfig(
+                    target_domain="test.com",
+                    authorized_domains=("test.com",),
+                )
+                scanner = MisconfigurationScanner(path, config=scanner_config)
                 self.assertEqual(scanner.load_assets(), [])
 
     def test_load_assets_missing_or_invalid_assets_list(self):
@@ -315,7 +332,11 @@ class TestScanner(unittest.TestCase):
                 path = os.path.join(tmpdir, f"invalid_assets_{idx}.json")
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(data, f)
-                scanner = MisconfigurationScanner(path)
+                scanner_config = AppConfig(
+                    target_domain="test.com",
+                    authorized_domains=("test.com",),
+                )
+                scanner = MisconfigurationScanner(path, config=scanner_config)
                 self.assertEqual(scanner.load_assets(), [])
 
     def test_malformed_individual_assets_missing_domain_and_bad_web_metadata(self):
@@ -398,7 +419,7 @@ class TestScanner(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"assets": raw_assets}, f)
 
-            scanner = MisconfigurationScanner(path, allow_local_lab=True)
+            scanner = MisconfigurationScanner(path, config=AppConfig(allow_local_lab=True))
             scanner.checks = [check_security_headers]
             findings = scanner.run_scan()
 
@@ -439,7 +460,7 @@ class TestScanner(unittest.TestCase):
                     f,
                 )
 
-            scanner = MisconfigurationScanner(path, allow_local_lab=True)
+            scanner = MisconfigurationScanner(path, config=AppConfig(allow_local_lab=True))
             scanner.checks = [check_security_headers]
 
             first_run = scanner.run_scan()
@@ -482,7 +503,7 @@ class TestScanner(unittest.TestCase):
                 )
 
             scanner = MisconfigurationScanner(
-                path, authorized_domains=("test.com",)
+                path, config=AppConfig(authorized_domains=("test.com",))
             )
             scanner.checks = [failing_check, succeeding_check]
             findings = scanner.run_scan()
@@ -564,7 +585,7 @@ class TestScanner(unittest.TestCase):
             # 1) Domain-only scope: IP literals (93.184.216.34, 127.0.0.1, 10.0.0.5) and
             #    unauthorized domains are NOT scanned; module globals are NOT mutated.
             scanner = MisconfigurationScanner(
-                path, authorized_domains=("example.com",)
+                path, config=AppConfig(authorized_domains=("example.com",))
             )
             scanner.checks = [recording_check]
             scanner.run_scan()
@@ -580,8 +601,7 @@ class TestScanner(unittest.TestCase):
             scanned_targets.clear()
             scanner_ip = MisconfigurationScanner(
                 path,
-                authorized_ips=("93.184.216.34", "127.0.0.1"),
-                allow_local_lab=False,
+                config=AppConfig(authorized_ips=("93.184.216.34", "127.0.0.1"), allow_local_lab=False),
             )
             scanner_ip.checks = [recording_check]
             scanner_ip.run_scan()
@@ -592,8 +612,7 @@ class TestScanner(unittest.TestCase):
             scanned_targets.clear()
             scanner_lab = MisconfigurationScanner(
                 path,
-                authorized_ips=("10.0.0.5",),
-                allow_local_lab=True,
+                config=AppConfig(authorized_ips=("10.0.0.5",), allow_local_lab=True),
             )
             scanner_lab.checks = [recording_check]
             scanner_lab.run_scan()

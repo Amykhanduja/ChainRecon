@@ -1,7 +1,7 @@
 from typing import List
 from backend.scanner.models import Finding
 from backend.utils.http import safe_request
-from datetime import datetime
+from datetime import datetime, timezone
 
 PATHS = ["/", "/config/", "/docs/", "/uploads/", "/static/"]
 
@@ -27,6 +27,6 @@ def check_directory_listing(asset_domain: str, web_info: dict) -> List[Finding]:
                     description=f"Directory listing is enabled on path: {path}",
                     evidence={"path": path, "status_code": 200, "directory_listing_detected": True},
                     recommendation="Disable directory indexing in the web server configuration.",
-                    detected_at=datetime.utcnow().isoformat()
+                    detected_at=datetime.now(timezone.utc).isoformat()
                 ))
     return findings

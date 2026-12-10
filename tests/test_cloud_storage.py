@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 
+from backend.config import AppConfig
 from backend.discovery.cloud_storage import (
     _identify_provider_by_domain,
     check_cloud_storage,
@@ -64,6 +65,11 @@ class TestCloudStorage(unittest.TestCase):
         cls.gcs_port = cls.gcs_server.server_port
         threading.Thread(target=cls.gcs_server.serve_forever, daemon=True).start()
 
+        cls.config = AppConfig(
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("127.0.0.1", "localhost"),
+        )
+
     @classmethod
     def tearDownClass(cls):
         for srv in (cls.s3_server, cls.gcs_server):
@@ -92,7 +98,7 @@ class TestCloudStorage(unittest.TestCase):
             "server": "AmazonS3",
             "url": f"http://127.0.0.1:{self.s3_port}",
         }
-        check_cloud_storage(asset)
+        check_cloud_storage(asset, config=self.config)
 
         self.assertTrue(asset.cloud_storage["detected"])
         self.assertEqual(asset.cloud_storage["provider"], "AWS S3")
@@ -106,7 +112,7 @@ class TestCloudStorage(unittest.TestCase):
             "server": "UploadServer",
             "url": f"http://127.0.0.1:{self.gcs_port}",
         }
-        check_cloud_storage(asset)
+        check_cloud_storage(asset, config=self.config)
 
         self.assertTrue(asset.cloud_storage["detected"])
         self.assertEqual(asset.cloud_storage["provider"], "Google Cloud Storage")
@@ -137,7 +143,7 @@ class TestCloudStorage(unittest.TestCase):
                 "server": "Windows-Azure-Blob",
                 "url": f"http://127.0.0.1:{hold_port}",
             }
-            check_cloud_storage(asset, timeout=0.2)
+            check_cloud_storage(asset, timeout=0.2, config=self.config)
 
             self.assertTrue(asset.cloud_storage["detected"])
             self.assertEqual(asset.cloud_storage["provider"], "Azure Blob Storage")
@@ -151,7 +157,7 @@ class TestCloudStorage(unittest.TestCase):
         asset = Asset(domain="example.com")
         asset.web = {"available": True, "server": "nginx/1.18.0"}
 
-        check_cloud_storage(asset)
+        check_cloud_storage(asset, config=self.config)
 
         self.assertEqual(asset.cloud_storage, {})
 
@@ -163,7 +169,7 @@ class TestCloudStorage(unittest.TestCase):
             "url": f"http://127.0.0.1:{self.s3_port}",
         }
 
-        check_cloud_storage(asset)
+        check_cloud_storage(asset, config=self.config)
 
         self.assertTrue(asset.cloud_storage["detected"])
         self.assertEqual(asset.cloud_storage["provider"], "AWS S3")
@@ -177,7 +183,7 @@ class TestCloudStorage(unittest.TestCase):
             "server": "AmazonS3",
             "url": f"http://127.0.0.1:{self.s3_port}",
         }
-        check_cloud_storage(asset)
+        check_cloud_storage(asset, config=self.config)
 
         self.assertEqual(_S3LocalHandler.get_requests(), [("HEAD", "/")])
 

@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 
+from backend.config import AppConfig
 from backend.discovery.discovery import AssetDiscovery, classify_environment
 from backend.discovery.models import Asset
 from backend.discovery.output import save_assets
@@ -24,7 +25,12 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(classify_environment("mail.example.com", root), "unknown")
 
     def test_discovery_flow_real_localhost_and_unresolvable(self):
-        engine = AssetDiscovery("localhost")
+        config = AppConfig(
+            target_domain="localhost",
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+        )
+        engine = AssetDiscovery("localhost", config=config)
         assets = engine.run_discovery()
 
         self.assertGreaterEqual(len(assets), 1)
@@ -37,7 +43,13 @@ class TestDiscovery(unittest.TestCase):
         self.assertIn("base_domain", local_asset.discovery_sources)
 
         # Unresolvable .invalid domain is dropped after real DNS resolution fails
-        invalid_engine = AssetDiscovery("nonexistent-chainrecon-test.invalid")
+        invalid_config = AppConfig(
+            target_domain="nonexistent-chainrecon-test.invalid",
+            authorized_domains=("nonexistent-chainrecon-test.invalid",),
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+        )
+        invalid_engine = AssetDiscovery("nonexistent-chainrecon-test.invalid", config=invalid_config)
         invalid_assets = invalid_engine.run_discovery()
         self.assertEqual(invalid_assets, [])
 

@@ -1,5 +1,6 @@
 import time
 from typing import Any, Dict, Optional
+from backend.config import AppConfig
 from backend.logger import get_logger
 from backend.utils.http import safe_request
 
@@ -9,6 +10,7 @@ logger = get_logger("discovery.http_probe")
 def _make_request(
     url: str,
     timeout: int = 3,
+    config: Optional[AppConfig] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -19,8 +21,14 @@ def _make_request(
     """
     start_time = time.time()
     try:
-        resp = safe_request(url, method="HEAD", timeout=timeout, detailed_error=True, **kwargs)
-        duration = time.time() - start_time
+        resp = safe_request(
+            url,
+            method="HEAD",
+            timeout=timeout,
+            detailed_error=True,
+            app_config=config,
+            **kwargs
+        )
 
         if resp is not None and resp.get("status_code") is not None:
             status_code = resp["status_code"]
@@ -34,12 +42,14 @@ def _make_request(
                     timeout=timeout,
                     max_body_size=1024,
                     detailed_error=True,
+                    app_config=config,
                     **kwargs,
                 )
                 if get_resp is not None and get_resp.get("status_code") is not None:
                     resp = get_resp
                     status_code = resp["status_code"]
 
+            duration = time.time() - start_time
             headers = resp.get("headers", {})
             redirect_loc = (
                 headers.get("location")
@@ -80,7 +90,7 @@ def _make_request(
         }
 
 
-def probe_http(domain: str, **kwargs: Any) -> Dict[str, Any]:
+def probe_http(domain: str, config: Optional[AppConfig] = None, **kwargs: Any) -> Dict[str, Any]:
     """
     Probes a domain for HTTP/HTTPS availability through the centralized secure request layer.
     Enforces HTTPS-first with secure fallback policy:
@@ -94,7 +104,7 @@ def probe_http(domain: str, **kwargs: Any) -> Dict[str, Any]:
     http_url = f"http://{domain}"
 
     logger.debug(f"Probing HTTPS for {domain}")
-    https_res = _make_request(https_url, **kwargs)
+    https_res = _make_request(https_url, config=config, **kwargs)
 
     # Case G: Valid HTTPS connection
     if https_res.get("available") is True:
@@ -115,7 +125,7 @@ def probe_http(domain: str, **kwargs: Any) -> Dict[str, Any]:
     # HTTPS service exists, but certificate failed verification.
     if https_err in ("tls_verification_failed", "hostname_mismatch", "tls_expired_certificate"):
         logger.debug(f"HTTPS TLS error for {domain}: {https_err}. Evaluating HTTP probe...")
-        http_res = _make_request(http_url, **kwargs)
+        http_res = _make_request(http_url, config=config, **kwargs)
         if http_res.get("available") is True:
             # Service is reachable over HTTP, but TLS on HTTPS has a verified failure
             http_res["tls_error"] = https_err
@@ -131,7 +141,7 @@ def probe_http(domain: str, **kwargs: Any) -> Dict[str, Any]:
 
     # Case A & B: HTTPS connection refused or timeout -> attempt HTTP fallback
     logger.debug(f"HTTPS unavailable ({https_err}), probing HTTP for {domain}")
-    http_res = _make_request(http_url, **kwargs)
+    http_res = _make_request(http_url, config=config, **kwargs)
     if http_res.get("available") is True:
         http_res["https_error"] = https_err
         return http_res

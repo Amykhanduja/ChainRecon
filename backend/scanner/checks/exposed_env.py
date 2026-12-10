@@ -1,7 +1,7 @@
 from typing import List
 from backend.scanner.models import Finding
 from backend.utils.http import safe_request
-from datetime import datetime
+from datetime import datetime, timezone
 
 def check_exposed_env(asset_domain: str, web_info: dict) -> List[Finding]:
     protocol = web_info.get("protocol", "http")
@@ -27,6 +27,6 @@ def check_exposed_env(asset_domain: str, web_info: dict) -> List[Finding]:
                     description="An environment configuration file (.env) appears to be publicly accessible.",
                     evidence={"path": "/.env", "status_code": 200, "content_type": content_type},
                     recommendation="Remove the .env file from the web root or strictly deny access to it.",
-                    detected_at=datetime.utcnow().isoformat()
+                    detected_at=datetime.now(timezone.utc).isoformat()
                 )]
     return []

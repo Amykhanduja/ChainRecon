@@ -1,7 +1,7 @@
 from typing import List
 from backend.scanner.models import Finding
 from backend.utils.http import safe_request
-from datetime import datetime
+from datetime import datetime, timezone
 
 def check_security_headers(asset_domain: str, web_info: dict) -> List[Finding]:
     protocol = web_info.get("protocol", "http")
@@ -38,5 +38,5 @@ def check_security_headers(asset_domain: str, web_info: dict) -> List[Finding]:
         description="The web server is not enforcing basic security headers.",
         evidence={"missing_headers": missing},
         recommendation="Configure the web server to include missing security headers.",
-        detected_at=datetime.utcnow().isoformat()
+        detected_at=datetime.now(timezone.utc).isoformat()
     )]
