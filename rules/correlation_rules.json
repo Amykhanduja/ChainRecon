@@ -1,3 +1,18 @@
 {
-  "rules": []
+  "rules": [
+    {
+      "rule_id": "ENV_AND_GIT_EXPOSURE",
+      "name": "Environment File and Git Repository Exposure",
+      "description": "Both an exposed .env file and an exposed .git directory are present on the same asset. This combination allows full source code and secret recovery, enabling complete application compromise.",
+      "severity": "CRITICAL",
+      "confidence": "HIGH",
+      "title_template": "Environment and Git Exposure on {asset}",
+      "description_template": "The asset {asset} exposes both a .env configuration file and a .git directory. The .env file contains sensitive configuration (database credentials, API keys, secrets) while the .git directory allows full source code reconstruction. Together, these enable an attacker to fully compromise the application and its infrastructure.",
+      "recommendation_template": "Immediately remove .env and .git directories from web-accessible paths. Rotate all secrets found in the exposed .env file. Review git history for additional exposed credentials. Configure web server to deny access to hidden files and version control directories.",
+      "required_finding_types": ["EXPOSED_ENV", "EXPOSED_GIT"],
+      "min_finding_count": 2,
+      "asset_grouping": "per_asset",
+      "evidence_keys": ["path", "status_code", "content_type", "response_indicator"]
+    }
+  ]
 }

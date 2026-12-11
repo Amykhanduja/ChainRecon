@@ -197,6 +197,24 @@ def main():
 
         logger.info("Stage 2 - Misconfiguration Scanner Complete.")
 
+        # 3. Finding Correlation Stage
+        correlations_output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data', 'correlations', 'correlations.json'))
+        os.makedirs(os.path.dirname(correlations_output_file), exist_ok=True)
+
+        from backend.correlation.engine import correlate_findings, load_correlation_rules
+        from backend.correlation.output import save_correlations
+
+        rules_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rules', 'correlation_rules.json'))
+        rules = load_correlation_rules(rules_path)
+        correlations = correlate_findings(findings, rules)
+
+        save_ok = save_correlations(correlations, len(findings), correlations_output_file, asset_count=len(discovered_assets))
+        if not save_ok:
+            logger.error("Stage 3 - Finding Correlation output save failed.")
+            sys.exit(1)
+
+        logger.info("Stage 3 - Finding Correlation Complete.")
+
     except ValueError as e:
         logger.error(f"Configuration error: {e}")
         sys.exit(1)
