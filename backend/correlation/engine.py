@@ -40,6 +40,7 @@ class Correlation:
     evidence: Dict[str, Any]
     recommendation: str
     detected_at: str
+    finding_evidence: Tuple[Dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -277,6 +278,19 @@ def check_rule_match(
         if isinstance(value, list) and len(value) == 1:
             evidence[key] = value[0]
 
+    # Build finding_evidence preserving per-finding provenance
+    # Order by finding_id for deterministic output
+    sorted_matching_findings = sorted(matching_findings, key=lambda f: f.finding_id)
+    finding_evidence = tuple(
+        {
+            "finding_id": f.finding_id,
+            "type": f.type,
+            "url": f.url,
+            "evidence": f.evidence,
+        }
+        for f in sorted_matching_findings
+    )
+
     asset = asset_findings[0].asset if asset_findings else "unknown"
 
     # Generate correlation ID using stable SHA-256 digest
@@ -298,6 +312,7 @@ def check_rule_match(
         evidence=evidence,
         recommendation=rule.recommendation_template.format(asset=asset),
         detected_at=datetime.now(timezone.utc).isoformat(),
+        finding_evidence=finding_evidence,
     )
 
 
@@ -354,4 +369,5 @@ def correlation_to_dict(correlation: Correlation) -> Dict[str, Any]:
         "evidence": correlation.evidence,
         "recommendation": correlation.recommendation,
         "detected_at": correlation.detected_at,
+        "finding_evidence": list(correlation.finding_evidence),
     }

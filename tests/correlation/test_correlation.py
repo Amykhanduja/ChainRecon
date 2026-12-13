@@ -18,6 +18,9 @@ from backend.correlation.engine import (
     load_correlation_rules,
     BUILTIN_RULES,
     CorrelationRule,
+    Correlation,
+    correlation_to_dict,
+    check_rule_match,
 )
 from backend.correlation.output import save_correlations
 from backend.scanner.checks.exposed_env import check_exposed_env
@@ -349,11 +352,39 @@ class TestCorrelationEngine(unittest.TestCase):
         # Verify correlation ID format
         self.assertTrue(corr.correlation_id.startswith("C-ENV_AND_GIT_EXPOSURE-127.0.0.1:"))
 
+        # Verify new finding_evidence field
+        self.assertTrue(hasattr(corr, "finding_evidence"))
+        self.assertEqual(len(corr.finding_evidence), 2)
+        # Should be ordered by finding_id
+        finding_ids_in_evidence = [fe["finding_id"] for fe in corr.finding_evidence]
+        self.assertEqual(finding_ids_in_evidence, sorted(finding_ids_in_evidence))
+        # Both finding types should be present
+        finding_types_in_evidence = {fe["type"] for fe in corr.finding_evidence}
+        self.assertEqual(finding_types_in_evidence, {"EXPOSED_ENV", "EXPOSED_GIT"})
+        # Each entry should have finding_id, type, url, evidence
+        for fe in corr.finding_evidence:
+            self.assertIn("finding_id", fe)
+            self.assertIn("type", fe)
+            self.assertIn("url", fe)
+            self.assertIn("evidence", fe)
+            self.assertIsInstance(fe["evidence"], dict)
+        # Verify finding_evidence maps to correct original findings
+        env_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_ENV")
+        git_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_GIT")
+        self.assertEqual(env_fe["url"], env_findings[0].url)
+        self.assertEqual(env_fe["evidence"], env_findings[0].evidence)
+        self.assertEqual(git_fe["url"], git_findings[0].url)
+        self.assertEqual(git_fe["evidence"], git_findings[0].evidence)
+
+        # Verify correlation_to_dict serializes finding_evidence
+        corr_dict = correlation_to_dict(corr)
+        self.assertIn("finding_evidence", corr_dict)
+        self.assertEqual(len(corr_dict["finding_evidence"]), 2)
+        self.assertEqual(corr_dict["finding_evidence"], list(corr.finding_evidence))
+
     def test_save_correlations_atomic_write(self):
         """Test atomic write of correlations output."""
         correlations = correlate_findings([])  # empty list for structure test
-        # Manually create a correlation for testing
-        from backend.correlation.engine import Correlation
         corr = Correlation(
             correlation_id="C-TEST-001",
             rule_id="TEST_RULE",
@@ -366,6 +397,7 @@ class TestCorrelationEngine(unittest.TestCase):
             evidence={"test": "value"},
             recommendation="Test recommendation",
             detected_at="2026-01-01T00:00:00+00:00",
+            finding_evidence=(),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -393,6 +425,7 @@ class TestCorrelationEngine(unittest.TestCase):
                 evidence={},
                 recommendation="Test recommendation 2",
                 detected_at="2026-01-01T00:00:00+00:00",
+                finding_evidence=(),
             )
             self.assertTrue(save_correlations([corr2], 1, out_path))
             with open(out_path, "r", encoding="utf-8") as f:
@@ -402,7 +435,6 @@ class TestCorrelationEngine(unittest.TestCase):
 
     def test_save_correlations_failure_cleanup(self):
         """Test temp file cleanup on write failure."""
-        from backend.correlation.engine import Correlation
         corr = Correlation(
             correlation_id="C-TEST-001",
             rule_id="TEST_RULE",
@@ -415,6 +447,7 @@ class TestCorrelationEngine(unittest.TestCase):
             evidence={},
             recommendation="Test",
             detected_at="2026-01-01T00:00:00+00:00",
+            finding_evidence=(),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -429,7 +462,6 @@ class TestCorrelationEngine(unittest.TestCase):
 
     def test_save_correlations_validation(self):
         """Test input validation in save_correlations."""
-        from backend.correlation.engine import Correlation
         corr = Correlation(
             correlation_id="C-TEST-001",
             rule_id="TEST_RULE",
@@ -442,6 +474,7 @@ class TestCorrelationEngine(unittest.TestCase):
             evidence={},
             recommendation="Test",
             detected_at="2026-01-01T00:00:00+00:00",
+            finding_evidence=(),
         )
 
         # Invalid filepath
@@ -463,7 +496,6 @@ class TestCorrelationEngine(unittest.TestCase):
 
     def test_save_correlations_existing_output_survives_failed_write(self):
         """Test that existing output file is preserved when write fails."""
-        from backend.correlation.engine import Correlation
         corr = Correlation(
             correlation_id="C-TEST-001",
             rule_id="TEST_RULE",
@@ -476,6 +508,7 @@ class TestCorrelationEngine(unittest.TestCase):
             evidence={},
             recommendation="Test",
             detected_at="2026-01-01T00:00:00+00:00",
+            finding_evidence=(),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -502,6 +535,7 @@ class TestCorrelationEngine(unittest.TestCase):
                     evidence={},
                     recommendation="Test 2",
                     detected_at="2026-01-01T00:00:00+00:00",
+                    finding_evidence=(),
                 )
                 result = save_correlations([corr2], 1, out_path, asset_count=2)
                 self.assertFalse(result)
@@ -1086,7 +1120,8 @@ class TestCorrelationSaveFailure(unittest.TestCase):
             description="Test",
             evidence={},
             recommendation="Fix",
-            detected_at=datetime.now(timezone.utc).isoformat()
+            detected_at=datetime.now(timezone.utc).isoformat(),
+            finding_evidence=(),
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1129,6 +1164,270 @@ class TestCorrelationSaveFailure(unittest.TestCase):
         self.assertLess(if_not_idx, complete_idx,
             "Completion message should come after the failure check")
 
+
+class TestFindingEvidenceProvenance(unittest.TestCase):
+    """Tests for finding_evidence field preserving per-finding evidence provenance."""
+
+    def test_finding_evidence_preserves_provenance(self):
+        """Test that finding_evidence preserves finding_id, type, url, and original evidence."""
+        from backend.scanner.models import Finding
+        from datetime import datetime, timezone
+
+        rule = CorrelationRule(
+            rule_id="TEST_RULE",
+            name="Test",
+            description="Test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Fix on {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path", "status_code", "content_type", "response_indicator"),
+        )
+
+        env_finding = Finding(
+            finding_id="F-0001",
+            asset="test.example.com",
+            url="http://test.example.com/.env",
+            type="EXPOSED_ENV",
+            severity="CRITICAL",
+            confidence="HIGH",
+            title="Exposed Env",
+            description="Test",
+            evidence={"path": "/.env", "status_code": 200, "content_type": "text/plain"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        git_finding = Finding(
+            finding_id="F-0002",
+            asset="test.example.com",
+            url="http://test.example.com/.git/HEAD",
+            type="EXPOSED_GIT",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Exposed Git",
+            description="Test",
+            evidence={"path": "/.git/HEAD", "status_code": 200, "response_indicator": "ref:"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        corr = check_rule_match(rule, [env_finding, git_finding])
+        self.assertIsNotNone(corr)
+
+        # Verify finding_evidence exists and has correct structure
+        self.assertTrue(hasattr(corr, "finding_evidence"))
+        self.assertEqual(len(corr.finding_evidence), 2)
+
+        # Verify ordering is deterministic by finding_id
+        finding_ids = [fe["finding_id"] for fe in corr.finding_evidence]
+        self.assertEqual(finding_ids, sorted(finding_ids))
+
+        # Verify each entry has required fields
+        for fe in corr.finding_evidence:
+            self.assertIn("finding_id", fe)
+            self.assertIn("type", fe)
+            self.assertIn("url", fe)
+            self.assertIn("evidence", fe)
+
+        # Verify EXPOSED_ENV finding evidence
+        env_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_ENV")
+        self.assertEqual(env_fe["finding_id"], "F-0001")
+        self.assertEqual(env_fe["url"], "http://test.example.com/.env")
+        self.assertEqual(env_fe["evidence"], {"path": "/.env", "status_code": 200, "content_type": "text/plain"})
+
+        # Verify EXPOSED_GIT finding evidence
+        git_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_GIT")
+        self.assertEqual(git_fe["finding_id"], "F-0002")
+        self.assertEqual(git_fe["url"], "http://test.example.com/.git/HEAD")
+        self.assertEqual(git_fe["evidence"], {"path": "/.git/HEAD", "status_code": 200, "response_indicator": "ref:"})
+
+    def test_finding_evidence_only_includes_matching_findings(self):
+        """Test that only findings matching the rule are included in finding_evidence."""
+        from backend.scanner.models import Finding
+        from datetime import datetime, timezone
+
+        rule = CorrelationRule(
+            rule_id="TEST_RULE",
+            name="Test",
+            description="Test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Fix on {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+        )
+
+        env_finding = Finding(
+            finding_id="F-0001",
+            asset="test.example.com",
+            url="http://test.example.com/.env",
+            type="EXPOSED_ENV",
+            severity="CRITICAL",
+            confidence="HIGH",
+            title="Exposed Env",
+            description="Test",
+            evidence={"path": "/.env"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        git_finding = Finding(
+            finding_id="F-0002",
+            asset="test.example.com",
+            url="http://test.example.com/.git/HEAD",
+            type="EXPOSED_GIT",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Exposed Git",
+            description="Test",
+            evidence={"path": "/.git/HEAD"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        # Extra finding that should NOT be in finding_evidence (wrong type)
+        other_finding = Finding(
+            finding_id="F-0003",
+            asset="test.example.com",
+            url="http://test.example.com/other",
+            type="OTHER_TYPE",
+            severity="LOW",
+            confidence="LOW",
+            title="Other",
+            description="Test",
+            evidence={"path": "/other"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        corr = check_rule_match(rule, [env_finding, git_finding, other_finding])
+        self.assertIsNotNone(corr)
+
+        # Only the two matching findings should be in finding_evidence
+        self.assertEqual(len(corr.finding_evidence), 2)
+        finding_ids = {fe["finding_id"] for fe in corr.finding_evidence}
+        self.assertEqual(finding_ids, {"F-0001", "F-0002"})
+
+    def test_finding_evidence_deterministic_ordering(self):
+        """Test that finding_evidence ordering is deterministic across runs."""
+        from backend.scanner.models import Finding
+        from datetime import datetime, timezone
+
+        rule = CorrelationRule(
+            rule_id="TEST_RULE",
+            name="Test",
+            description="Test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Fix on {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+        )
+
+        # Create findings in reverse order
+        git_finding = Finding(
+            finding_id="F-0002",
+            asset="test.example.com",
+            url="http://test.example.com/.git/HEAD",
+            type="EXPOSED_GIT",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Exposed Git",
+            description="Test",
+            evidence={"path": "/.git/HEAD"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        env_finding = Finding(
+            finding_id="F-0001",
+            asset="test.example.com",
+            url="http://test.example.com/.env",
+            type="EXPOSED_ENV",
+            severity="CRITICAL",
+            confidence="HIGH",
+            title="Exposed Env",
+            description="Test",
+            evidence={"path": "/.env"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        corr = check_rule_match(rule, [git_finding, env_finding])
+        self.assertIsNotNone(corr)
+
+        # Should be ordered by finding_id (F-0001 first, then F-0002)
+        self.assertEqual(corr.finding_evidence[0]["finding_id"], "F-0001")
+        self.assertEqual(corr.finding_evidence[1]["finding_id"], "F-0002")
+
+    def test_correlation_to_dict_includes_finding_evidence(self):
+        """Test that correlation_to_dict serializes finding_evidence."""
+        from backend.scanner.models import Finding
+        from datetime import datetime, timezone
+
+        rule = CorrelationRule(
+            rule_id="TEST_RULE",
+            name="Test",
+            description="Test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Fix on {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+        )
+
+        env_finding = Finding(
+            finding_id="F-0001",
+            asset="test.example.com",
+            url="http://test.example.com/.env",
+            type="EXPOSED_ENV",
+            severity="CRITICAL",
+            confidence="HIGH",
+            title="Exposed Env",
+            description="Test",
+            evidence={"path": "/.env"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        git_finding = Finding(
+            finding_id="F-0002",
+            asset="test.example.com",
+            url="http://test.example.com/.git/HEAD",
+            type="EXPOSED_GIT",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Exposed Git",
+            description="Test",
+            evidence={"path": "/.git/HEAD"},
+            recommendation="Fix",
+            detected_at="2026-01-01T00:00:00+00:00"
+        )
+
+        corr = check_rule_match(rule, [env_finding, git_finding])
+        self.assertIsNotNone(corr)
+
+        corr_dict = correlation_to_dict(corr)
+        self.assertIn("finding_evidence", corr_dict)
+        self.assertEqual(len(corr_dict["finding_evidence"]), 2)
+        self.assertEqual(corr_dict["finding_evidence"], list(corr.finding_evidence))
 
 if __name__ == "__main__":
     unittest.main()
