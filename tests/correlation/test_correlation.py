@@ -321,9 +321,33 @@ class TestCorrelationEngine(unittest.TestCase):
 
         correlations = correlate_findings(all_findings, builtin_rules)
         self.assertEqual(len(correlations), 1)
-        self.assertEqual(correlations[0].rule_id, "ENV_AND_GIT_EXPOSURE")
-        self.assertEqual(correlations[0].severity, "CRITICAL")
-        self.assertEqual(correlations[0].confidence, "HIGH")
+        corr = correlations[0]
+        self.assertEqual(corr.rule_id, "ENV_AND_GIT_EXPOSURE")
+        self.assertEqual(corr.severity, "CRITICAL")
+        self.assertEqual(corr.confidence, "HIGH")
+        # Additional assertions: evidence keys match actual Stage 2 findings
+        self.assertIn("path", corr.evidence)
+        self.assertIn("status_code", corr.evidence)
+        self.assertIn("content_type", corr.evidence)
+        self.assertIn("response_indicator", corr.evidence)
+        # Verify evidence values are correct
+        # status_code appears in both findings, so it's a list
+        self.assertEqual(corr.evidence["status_code"], [200, 200])
+        # response_indicator only in git finding, so it's a single value
+        self.assertEqual(corr.evidence["response_indicator"], "ref:")
+        # Assert aggregated path values correspond to actual findings
+        self.assertIn("/.env", corr.evidence["path"])
+        self.assertIn("/.git/HEAD", corr.evidence["path"])
+        # Assert content_type corresponds to actual EXPOSED_ENV finding
+        self.assertEqual(corr.evidence["content_type"], env_findings[0].evidence["content_type"])
+        # Verify title, description, recommendation are rendered with asset
+        self.assertIn("127.0.0.1", corr.title)
+        self.assertIn("127.0.0.1", corr.description)
+        # Verify recommendation includes new guidance (review Git history and access logs)
+        self.assertIn("Review Git history", corr.recommendation)
+        self.assertIn("Review access logs", corr.recommendation)
+        # Verify correlation ID format
+        self.assertTrue(corr.correlation_id.startswith("C-ENV_AND_GIT_EXPOSURE-127.0.0.1:"))
 
     def test_save_correlations_atomic_write(self):
         """Test atomic write of correlations output."""
