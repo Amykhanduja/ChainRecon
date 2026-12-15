@@ -6,11 +6,15 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from backend import config
 from backend.config import AppConfig
 from backend.logger import get_logger
+from backend.scanner.checks.cookie_attributes import check_cookie_attributes
+from backend.scanner.checks.cors import check_cors
+from backend.scanner.checks.default_pages import check_default_pages
 from backend.scanner.checks.directory_listing import check_directory_listing
 from backend.scanner.checks.exposed_env import check_exposed_env
 from backend.scanner.checks.exposed_git import check_exposed_git
 from backend.scanner.checks.security_headers import check_security_headers
 from backend.scanner.checks.verbose_error import check_verbose_error
+from backend.scanner.checks.https_enforcement import check_https_enforcement
 from backend.scanner.models import Finding
 from backend.utils.http import (
     is_host_in_scope,
@@ -41,6 +45,10 @@ class MisconfigurationScanner:
             check_exposed_git,
             check_exposed_env,
             check_verbose_error,
+            check_cookie_attributes,
+            check_cors,
+            check_default_pages,
+            check_https_enforcement,
         ]
 
     def _extract_web_endpoint(
@@ -113,10 +121,15 @@ class MisconfigurationScanner:
             if ":" in normalized_domain
             else normalized_domain
         )
-        if port != default_port:
-            base_url = f"{protocol}://{host_for_url}:{port}"
+        # Preserve path from parsed URL if it was provided, otherwise use root
+        if raw_url is not None:
+            # Use the full normalized URL from parsing (includes path)
+            base_url = parsed["normalized_url"]
         else:
-            base_url = f"{protocol}://{host_for_url}"
+            if port != default_port:
+                base_url = f"{protocol}://{host_for_url}:{port}"
+            else:
+                base_url = f"{protocol}://{host_for_url}"
 
         if parse_and_validate_url(base_url) is None:
             logger.warning(
