@@ -97,6 +97,16 @@ Examples:
         type=str,
         help="Output path for correlations.json (default: data/correlations/correlations.json)"
     )
+    parser.add_argument(
+        "--report-output",
+        type=str,
+        help="Output path for unified JSON report (default: data/reports/report.json)"
+    )
+    parser.add_argument(
+        "--html-report-output",
+        type=str,
+        help="Output path for HTML report (default: data/reports/report.html)"
+    )
     # Tool paths
     parser.add_argument(
         "--subfinder-path",
@@ -157,6 +167,10 @@ def build_config(args: argparse.Namespace) -> AppConfig:
             config.findings_output = args.findings_output
         if args.correlations_output:
             config.correlations_output = args.correlations_output
+        if args.report_output:
+            config.report_output = args.report_output
+        if args.html_report_output:
+            config.html_report_output = args.html_report_output
 
     return config
 
@@ -228,6 +242,37 @@ def main():
             sys.exit(1)
 
         logger.info("Stage 3 - Finding Correlation Complete.")
+
+
+        # 4. Unified Reporting Stage
+        from backend.reporting.report import build_report
+        from backend.reporting.output import save_report, save_html_report
+        from backend.reporting.html import render_html_report
+
+        report_output_file = config.report_output
+        if not os.path.isabs(report_output_file):
+            report_output_file = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), '..', report_output_file)
+            )
+
+        html_report_output_file = config.html_report_output
+        if not os.path.isabs(html_report_output_file):
+            html_report_output_file = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), '..', html_report_output_file)
+            )
+
+        unified_report = build_report(discovered_assets, findings, correlations)
+
+        if not save_report(unified_report, report_output_file):
+            logger.error("Stage 4 - JSON report save failed.")
+            sys.exit(1)
+
+        html_report = render_html_report(unified_report)
+        if not save_html_report(html_report, html_report_output_file):
+            logger.error("Stage 4 - HTML report save failed.")
+            sys.exit(1)
+
+        logger.info("Stage 4 - Unified Reporting Complete.")
 
     except ValueError as e:
         logger.error(f"Configuration error: {e}")

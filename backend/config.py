@@ -153,6 +153,8 @@ EXTERNAL_SOURCE_MAX_RESPONSE_BYTES: int = 10 * 1024 * 1024  # 10 MiB limit
 DEFAULT_ASSETS_OUTPUT: str = "data/assets/asset_list.json"
 DEFAULT_FINDINGS_OUTPUT: str = "data/findings/findings.json"
 DEFAULT_CORRELATIONS_OUTPUT: str = "data/correlations/correlations.json"
+DEFAULT_REPORT_OUTPUT: str = "data/reports/report.json"
+DEFAULT_HTML_REPORT_OUTPUT: str = "data/reports/report.html"
 
 _DOMAIN_REGEX = re.compile(
     r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$"
@@ -198,6 +200,8 @@ _APP_CONFIG_FIELDS = frozenset({
     "assets_output",
     "findings_output",
     "correlations_output",
+    "report_output",
+    "html_report_output",
     "log_level",
 })
 _NULLABLE_CONFIG_FIELDS = frozenset({"target_domain", "subfinder_path", "nmap_path"})
@@ -510,6 +514,8 @@ class AppConfig:
     assets_output: str = DEFAULT_ASSETS_OUTPUT
     findings_output: str = DEFAULT_FINDINGS_OUTPUT
     correlations_output: str = DEFAULT_CORRELATIONS_OUTPUT
+    report_output: str = DEFAULT_REPORT_OUTPUT
+    html_report_output: str = DEFAULT_HTML_REPORT_OUTPUT
     # Logging
     log_level: str = "INFO"
 
@@ -772,6 +778,12 @@ class AppConfig:
             self.correlations_output = self._validate_path_field(
                 self.correlations_output, "correlations_output", allow_none=False
             )
+            self.report_output = self._validate_path_field(
+                self.report_output, "report_output", allow_none=False
+            )
+            self.html_report_output = self._validate_path_field(
+                self.html_report_output, "html_report_output", allow_none=False
+            )
 
 
             if not isinstance(self.log_level, str) or not self.log_level.strip():
@@ -938,6 +950,8 @@ class AppConfig:
             "assets_output": self.assets_output,
             "findings_output": self.findings_output,
             "correlations_output": self.correlations_output,
+            "report_output": self.report_output,
+            "html_report_output": self.html_report_output,
             "log_level": self.log_level,
         }
 
@@ -971,6 +985,8 @@ class AppConfig:
             "assets_output": str,
             "findings_output": str,
             "correlations_output": str,
+            "report_output": str,
+            "html_report_output": str,
             "log_level": str,
         }
 

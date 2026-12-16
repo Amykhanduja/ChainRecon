@@ -36,6 +36,8 @@ class TestConfigAndScopeManagement(unittest.TestCase):
         self.assertEqual(cfg.max_redirects, MAX_REDIRECTS)
         self.assertEqual(cfg.follow_redirects, FOLLOW_REDIRECTS_DEFAULT)
         self.assertEqual(cfg.user_agent, USER_AGENT)
+        self.assertEqual(cfg.report_output, "data/reports/report.json")
+        self.assertEqual(cfg.html_report_output, "data/reports/report.html")
 
         # Fails closed: nothing is authorized
         self.assertFalse(cfg.is_authorized("example.com"))
@@ -193,6 +195,9 @@ class TestConfigAndScopeManagement(unittest.TestCase):
             "subfinder_timeout": 30,
             "assets_output": "custom/assets.json",
             "findings_output": "custom/findings.json",
+            "correlations_output": "custom/correlations.json",
+            "report_output": "custom/report.json",
+            "html_report_output": "custom/report.html",
         }
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
@@ -212,6 +217,9 @@ class TestConfigAndScopeManagement(unittest.TestCase):
             self.assertEqual(cfg.subfinder_timeout, 30)
             self.assertEqual(cfg.assets_output, "custom/assets.json")
             self.assertEqual(cfg.findings_output, "custom/findings.json")
+            self.assertEqual(cfg.correlations_output, "custom/correlations.json")
+            self.assertEqual(cfg.report_output, "custom/report.json")
+            self.assertEqual(cfg.html_report_output, "custom/report.html")
 
             # Check authorization
             self.assertTrue(cfg.is_authorized("assessment.target.com"))
@@ -517,7 +525,10 @@ class TestConfigAndScopeManagement(unittest.TestCase):
         self.assertEqual(cfg_zero_redir.max_redirects, 0)
 
         # Invalid output paths and tool paths
-        for path_field in ("assets_output", "findings_output"):
+        for path_field in (
+            "assets_output", "findings_output", "correlations_output",
+            "report_output", "html_report_output",
+        ):
             for bad_path in ("", "   ", 123, None, "out\x00.json", "data/assets/", ".", ".."):
                 with self.subTest(path_field=path_field, bad_path=bad_path):
                     with self.assertRaises(ValueError):
@@ -582,6 +593,9 @@ class TestConfigAndScopeManagement(unittest.TestCase):
                 "external_source_max_bytes": 1048576,
                 "assets_output": "out/assets.json",
                 "findings_output": "out/findings.json",
+                "correlations_output": "out/correlations.json",
+                "report_output": "out/report.json",
+                "html_report_output": "out/report.html",
                 "log_level": "debug",
             }
             with open(valid_path, "w", encoding="utf-8") as f:
