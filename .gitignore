@@ -56,7 +56,12 @@ data/attack_chains/*.json
 !data/assets/.gitkeep
 !data/findings/.gitkeep
 !data/attack_chains/.gitkeep
+data/correlations/*.json
+data/reports/*.json
+data/reports/*.html
 
+!data/correlations/.gitkeep
+!data/reports/.gitkeep
 # Runtime / temporary files
 server.pid
 scratch/

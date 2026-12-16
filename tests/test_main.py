@@ -6,7 +6,7 @@ from argparse import Namespace
 
 from backend.config import AppConfig
 from backend.main import build_config
-
+from backend.main import build_config, resolve_output_path
 
 class TestMainConfig(unittest.TestCase):
 
@@ -29,6 +29,20 @@ class TestMainConfig(unittest.TestCase):
         }
         values.update(overrides)
         return Namespace(**values)
+
+    def test_relative_output_path_uses_current_working_directory(self):
+        expected = os.path.abspath("custom/report.json")
+        self.assertEqual(
+            resolve_output_path("custom/report.json"),
+            expected,
+        )
+
+    def test_absolute_output_path_remains_unchanged(self):
+        absolute_path = os.path.abspath("/tmp/chainrecon/report.json")
+        self.assertEqual(
+            resolve_output_path(absolute_path),
+            absolute_path,
+        )
 
     def test_default_report_output_paths(self):
         config = build_config(self.make_args())

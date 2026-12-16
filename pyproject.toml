@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chainrecon"
+version = "0.1.0"
+description = "A modular, multi-stage reconnaissance and vulnerability discovery pipeline"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=41.0.7",
+]
+
+[project.scripts]
+chainrecon = "backend.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["backend*"]
+
+[tool.setuptools.package-data]
+"backend.rules" = ["correlation_rules.json"]

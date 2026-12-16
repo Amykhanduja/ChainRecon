@@ -16,24 +16,31 @@ logger = get_logger("chainrecon.main")
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for ChainRecon."""
     parser = argparse.ArgumentParser(
+        prog="chainrecon",
         description="ChainRecon - Automated Attack-Chain Discovery Platform",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   # Run against a target domain with explicit authorization
-  python -m backend.main --target example.com --authorized-domains example.com
+  chainrecon --target example.com --authorized-domains example.com
 
   # Run with a configuration file
-  python -m backend.main --config config.json
+  chainrecon --config config.json
 
   # Run in local-lab mode against localhost
-  python -m backend.main --target localhost --local-lab
+  chainrecon --target localhost --local-lab
 
   # Run with authorized IPs
-  python -m backend.main --target 192.168.1.100 --authorized-ips 192.168.1.0/24 --local-lab
+  chainrecon --target 192.168.1.100 --authorized-ips 192.168.1.0/24 --local-lab
         """
     )
 
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"%(prog)s {__import__('backend').__version__}",
+    )
     # Target configuration
     parser.add_argument(
         "--target", "-t",
@@ -114,11 +121,6 @@ Examples:
         help="Path to subfinder binary"
     )
 
-    parser.add_argument(
-        "--nmap-path",
-        type=str,
-        help="Path to nmap binary"
-    )
 
     # Logging
     parser.add_argument(
@@ -159,8 +161,6 @@ def build_config(args: argparse.Namespace) -> AppConfig:
 
         if args.subfinder_path:
             config.subfinder_path = args.subfinder_path
-        if args.nmap_path:
-            config.nmap_path = args.nmap_path
         if args.assets_output:
             config.assets_output = args.assets_output
         if args.findings_output:
@@ -174,7 +174,9 @@ def build_config(args: argparse.Namespace) -> AppConfig:
 
     return config
 
-
+def resolve_output_path(filepath: str) -> str:
+    """Resolve relative output paths against the current working directory."""
+    return os.path.abspath(filepath)
 def main():
     args = parse_args()
 
@@ -186,6 +188,11 @@ def main():
     try:
         # Build and validate configuration
         config = build_config(args)
+        output_file = resolve_output_path(config.assets_output)
+        findings_output_file = resolve_output_path(config.findings_output)
+        correlations_output_file = resolve_output_path(config.correlations_output)
+        report_output_file = resolve_output_path(config.report_output)
+        html_report_output_file = resolve_output_path(config.html_report_output)
         logger.info(f"Target domain: {config.target_domain}")
         logger.info(f"Authorized domains: {config.authorized_domains}")
         logger.info(f"Authorized IPs: {config.authorized_ips}")
@@ -232,7 +239,11 @@ def main():
         from backend.correlation.engine import correlate_findings, load_correlation_rules
         from backend.correlation.output import save_correlations
 
-        rules_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rules', 'correlation_rules.json'))
+        rules_path = os.path.join(
+            os.path.dirname(__file__),
+            "rules",
+            "correlation_rules.json",
+        )
         rules = load_correlation_rules(rules_path)
         correlations = correlate_findings(findings, rules)
 
@@ -280,7 +291,6 @@ def main():
     except Exception as e:
         logger.error(f"Unexpected error: {e}", exc_info=True)
         sys.exit(1)
-
 
 if __name__ == "__main__":
     main()
