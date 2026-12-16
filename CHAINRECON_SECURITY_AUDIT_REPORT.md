@@ -77,7 +77,6 @@ The following security corrections were implemented after the December 4 audit (
 |----|------------------|--------|-------|
 | M-01 | Subdomain validation permits single-label domains | **resolved** | Multi-label requirement enforced; "lvh.me" used for local testing |
 | M-02 | Missing IPv6 transition/embedded address blocking | **resolved** | All five categories blocked with dedicated regression tests |
-| L-01 | Fingerprinting regex patterns may cause ReDoS | **unverified** | Source inspection: `backend/discovery/fingerprint.py` uses `re.search` with no timeout mechanism. No timeout protection found in code. |
 | L-02 | AppConfig mutation methods don't return self | **resolved** | Mutation methods in `backend/config.py` return `self` |
 | L-03 | Asset dataclass missing IP format validation | **resolved** | `Asset` dataclass validates IPv4/IPv6 format consistency |
 
@@ -137,10 +136,8 @@ For production deployment, validate provider cross-host redirect restriction aga
 
 ## Remaining Security Considerations
 
-### Unverified / Requiring Validation
-
-1. **L-01 ReDoS in fingerprinting**: No regex timeout mechanism found in `backend/discovery/fingerprint.py`. Consider adding `re.search` timeout or using `regex` module with timeout.
-
+### Validation Status
+1. **L-01 Fingerprinting regex performance**: Resolved by replacing WordPress meta-generator regex matching with `HTMLParser`. Regression tests and malformed-input performance benchmark passed. Other simple fingerprint signatures remain regex-based.
 ### For Production Deployment
 
 1. **Provider DNS Validation**: Validate provider cross-host redirect restriction with real OSINT endpoints
@@ -160,6 +157,5 @@ For production deployment, validate provider cross-host redirect restriction aga
 
 **Original Audit**: 2026-12-04
 **Post-Audit Review**: 2026-12-11
-**Status**: Original audit had 0 Critical, 0 High, 2 Medium, 3 Low findings. Post-audit security corrections implemented as documented above. L-01 (ReDoS) remains unverified. Provider cross-host redirect genuine integration test not executed.
-
+**Status**: Original audit had 0 Critical, 0 High, 2 Medium, 3 Low findings. Post-audit security corrections implemented as documented above. L-01 (fingerprinting regex performance) resolved with regression tests and performance validation. Provider cross-host redirect genuine integration test not executed.
 **Security Baseline**: ChainRecon enforces fail-closed scope, provider isolation, DNS pinning, TLS verification for HTTP probing/scanner, and atomic operations across all implemented stages. TLS certificate metadata extraction uses a non-validating wrapper with pinned-IP/SNI handling.

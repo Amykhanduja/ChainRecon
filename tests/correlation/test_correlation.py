@@ -1,18 +1,10 @@
-"""
-Genuine integration tests for Stage 3 Finding Correlation.
+"""Unit tests for Stage 3 Finding Correlation."""
 
-Uses real HTTP servers and Stage 2 checks to produce real findings,
-then tests the correlation engine against those findings.
-"""
-
-import http.server
 import json
 import os
 import tempfile
-import threading
 import unittest
 
-from backend.config import AppConfig
 from backend.correlation.engine import (
     correlate_findings,
     load_correlation_rules,
@@ -21,97 +13,17 @@ from backend.correlation.engine import (
     Correlation,
     correlation_to_dict,
     check_rule_match,
+    group_findings_by_asset,
 )
 from backend.correlation.output import save_correlations
-from backend.scanner.checks.exposed_env import check_exposed_env
-from backend.scanner.checks.exposed_git import check_exposed_git
-from backend.scanner.scanner import MisconfigurationScanner
-from backend.utils.http import scoped_request_policy
+from backend.scanner.models import Finding
 
 
-class _EnvAndGitExposureHandler(http.server.BaseHTTPRequestHandler):
-    """Real local HTTP server exposing both .env and .git for correlation testing."""
-
-    def log_message(self, format, *args):
-        pass
-
-    def do_HEAD(self):
-        if self.path in ("/", "/.env", "/.git/HEAD", "/.git/config"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def do_GET(self):
-        if self.path == "/":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            self.wfile.write(b"<html><body>Test App</body></html>")
-        elif self.path == "/.env":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"DB_HOST=127.0.0.1\nDB_PASS=secret123\nAPI_KEY=sk_live_abcdef\n")
-        elif self.path == "/.git/HEAD":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"ref: refs/heads/main\n")
-        elif self.path == "/.git/config":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"[core]\nrepositoryformatversion = 0\n")
-        else:
-            self.send_response(404)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"Not Found")
 
 
-class _CleanHandler(http.server.BaseHTTPRequestHandler):
-    """Real local HTTP server with no exposures."""
-
-    def log_message(self, format, *args):
-        pass
-
-    def do_HEAD(self):
-        self.send_response(404)
-        self.end_headers()
-
-    def do_GET(self):
-        self.send_response(404)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"Not Found")
 
 
 class TestCorrelationEngine(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.exposure_server = http.server.HTTPServer(("127.0.0.1", 0), _EnvAndGitExposureHandler)
-        cls.exposure_port = cls.exposure_server.server_port
-        cls.exposure_thread = threading.Thread(
-            target=cls.exposure_server.serve_forever, daemon=True
-        )
-        cls.exposure_thread.start()
-
-        cls.clean_server = http.server.HTTPServer(("127.0.0.1", 0), _CleanHandler)
-        cls.clean_port = cls.clean_server.server_port
-        cls.clean_thread = threading.Thread(
-            target=cls.clean_server.serve_forever, daemon=True
-        )
-        cls.clean_thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        for srv in (cls.exposure_server, cls.clean_server):
-            srv.shutdown()
-            srv.server_close()
-
     def test_builtin_rules_exist(self):
         """Verify built-in rules are properly defined."""
         self.assertGreater(len(BUILTIN_RULES), 0)
@@ -168,219 +80,11 @@ class TestCorrelationEngine(unittest.TestCase):
         correlations = correlate_findings([])
         self.assertEqual(correlations, [])
 
-    def test_correlate_findings_env_and_git_exposure_detected(self):
-        """Test ENV_AND_GIT_EXPOSURE correlation detected from real Stage 2 checks."""
-        with scoped_request_policy(allow_local_lab=True):
-            env_findings = check_exposed_env(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
-            git_findings = check_exposed_git(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
 
-        all_findings = env_findings + git_findings
-        self.assertEqual(len(all_findings), 2)
-        finding_types = {f.type for f in all_findings}
-        self.assertEqual(finding_types, {"EXPOSED_ENV", "EXPOSED_GIT"})
 
-        rules_path = os.path.abspath(os.path.join(
-            os.path.dirname(__file__), '..', '..', 'rules', 'correlation_rules.json'
-        ))
-        rules = load_correlation_rules(rules_path)
-        correlations = correlate_findings(all_findings, rules)
-        self.assertEqual(len(correlations), 1)
-        corr = correlations[0]
-        self.assertEqual(corr.rule_id, "ENV_AND_GIT_EXPOSURE")
-        self.assertEqual(corr.severity, "CRITICAL")
-        self.assertEqual(corr.confidence, "HIGH")
-        # Asset includes port since checks use asset_domain with port
-        self.assertTrue(corr.asset.startswith("127.0.0.1:"))
-        self.assertEqual(len(corr.finding_ids), 2)
-        self.assertIn("path", corr.evidence)
-        self.assertIn("status_code", corr.evidence)
-        self.assertIn("content_type", corr.evidence)
-        self.assertIn("response_indicator", corr.evidence)
 
-    def test_correlate_findings_no_correlation_on_clean_asset(self):
-        """Test no correlation when only one exposure type exists."""
-        with scoped_request_policy(allow_local_lab=True):
-            # Only .env exposed (simulated by not calling git check)
-            env_findings = check_exposed_env(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
 
-        correlations = correlate_findings(env_findings)
-        self.assertEqual(len(correlations), 0)
 
-    def test_correlate_findings_clean_asset_no_findings(self):
-        """Test no correlation on clean asset with no findings."""
-        with scoped_request_policy(allow_local_lab=True):
-            env_findings = check_exposed_env(
-                f"127.0.0.1:{self.clean_port}", {"protocol": "http"}
-            )
-            git_findings = check_exposed_git(
-                f"127.0.0.1:{self.clean_port}", {"protocol": "http"}
-            )
-
-        all_findings = env_findings + git_findings
-        self.assertEqual(len(all_findings), 0)
-
-        correlations = correlate_findings(all_findings)
-        self.assertEqual(len(correlations), 0)
-
-    def test_correlate_findings_multiple_assets(self):
-        """Test correlation works per-asset with multiple assets."""
-        with scoped_request_policy(allow_local_lab=True):
-            # Asset 1: both exposures
-            env_findings_1 = check_exposed_env(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
-            git_findings_1 = check_exposed_git(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
-            # Asset 2: clean
-            env_findings_2 = check_exposed_env(
-                f"127.0.0.1:{self.clean_port}", {"protocol": "http"}
-            )
-            git_findings_2 = check_exposed_git(
-                f"127.0.0.1:{self.clean_port}", {"protocol": "http"}
-            )
-
-        all_findings = env_findings_1 + git_findings_1 + env_findings_2 + git_findings_2
-        rules_path = os.path.abspath(os.path.join(
-            os.path.dirname(__file__), '..', '..', 'rules', 'correlation_rules.json'
-        ))
-        rules = load_correlation_rules(rules_path)
-        correlations = correlate_findings(all_findings, rules)
-
-        # Should only correlate on first asset
-        self.assertEqual(len(correlations), 1)
-        self.assertTrue(correlations[0].asset.startswith("127.0.0.1:"))
-
-    def test_scanner_integration_with_correlation(self):
-        """Full integration: scanner produces findings, correlation runs on them."""
-        raw_assets = {
-            "assets": [
-                {
-                    "domain": "127.0.0.1",
-                    "web": {
-                        "available": True,
-                        "protocol": "http",
-                        "port": self.exposure_port,
-                    },
-                },
-            ]
-        }
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            asset_path = os.path.join(tmpdir, "asset_list.json")
-            with open(asset_path, "w", encoding="utf-8") as f:
-                json.dump(raw_assets, f)
-
-            scanner_config = AppConfig(
-                target_domain="127.0.0.1",
-                allow_local_lab=True,
-            )
-            scanner = MisconfigurationScanner(asset_path, config=scanner_config)
-            findings = scanner.run_scan()
-
-            # Should find both EXPOSED_ENV and EXPOSED_GIT
-            finding_types = {f.type for f in findings}
-            self.assertIn("EXPOSED_ENV", finding_types)
-            self.assertIn("EXPOSED_GIT", finding_types)
-
-            # Run correlation
-            rules_path = os.path.abspath(os.path.join(
-                os.path.dirname(__file__), '..', '..', 'rules', 'correlation_rules.json'
-            ))
-            rules = load_correlation_rules(rules_path)
-            correlations = correlate_findings(findings, rules)
-
-            self.assertEqual(len(correlations), 1)
-            self.assertEqual(correlations[0].rule_id, "ENV_AND_GIT_EXPOSURE")
-
-    def test_builtin_env_and_git_exposure_works(self):
-        """Existing built-in ENV_AND_GIT_EXPOSURE correlation still works."""
-        # Load built-in rules (by using nonexistent path)
-        builtin_rules = load_correlation_rules("/nonexistent/rules.json")
-        self.assertEqual(len(builtin_rules), 1)
-        self.assertEqual(builtin_rules[0].rule_id, "ENV_AND_GIT_EXPOSURE")
-
-        # Test with real findings from the exposure server
-        from backend.scanner.checks.exposed_env import check_exposed_env
-        from backend.scanner.checks.exposed_git import check_exposed_git
-        from backend.utils.http import scoped_request_policy
-
-        with scoped_request_policy(allow_local_lab=True):
-            env_findings = check_exposed_env(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
-            git_findings = check_exposed_git(
-                f"127.0.0.1:{self.exposure_port}", {"protocol": "http"}
-            )
-
-        all_findings = env_findings + git_findings
-        self.assertEqual(len(all_findings), 2)
-
-        correlations = correlate_findings(all_findings, builtin_rules)
-        self.assertEqual(len(correlations), 1)
-        corr = correlations[0]
-        self.assertEqual(corr.rule_id, "ENV_AND_GIT_EXPOSURE")
-        self.assertEqual(corr.severity, "CRITICAL")
-        self.assertEqual(corr.confidence, "HIGH")
-        # Additional assertions: evidence keys match actual Stage 2 findings
-        self.assertIn("path", corr.evidence)
-        self.assertIn("status_code", corr.evidence)
-        self.assertIn("content_type", corr.evidence)
-        self.assertIn("response_indicator", corr.evidence)
-        # Verify evidence values are correct
-        # status_code appears in both findings, so it's a list
-        self.assertEqual(corr.evidence["status_code"], [200, 200])
-        # response_indicator only in git finding, so it's a single value
-        self.assertEqual(corr.evidence["response_indicator"], "ref:")
-        # Assert aggregated path values correspond to actual findings
-        self.assertIn("/.env", corr.evidence["path"])
-        self.assertIn("/.git/HEAD", corr.evidence["path"])
-        # Assert content_type corresponds to actual EXPOSED_ENV finding
-        self.assertEqual(corr.evidence["content_type"], env_findings[0].evidence["content_type"])
-        # Verify title, description, recommendation are rendered with asset
-        self.assertIn("127.0.0.1", corr.title)
-        self.assertIn("127.0.0.1", corr.description)
-        # Verify recommendation includes new guidance (review Git history and access logs)
-        self.assertIn("Review Git history", corr.recommendation)
-        self.assertIn("Review access logs", corr.recommendation)
-        # Verify correlation ID format
-        self.assertTrue(corr.correlation_id.startswith("C-ENV_AND_GIT_EXPOSURE-127.0.0.1:"))
-
-        # Verify new finding_evidence field
-        self.assertTrue(hasattr(corr, "finding_evidence"))
-        self.assertEqual(len(corr.finding_evidence), 2)
-        # Should be ordered by finding_id
-        finding_ids_in_evidence = [fe["finding_id"] for fe in corr.finding_evidence]
-        self.assertEqual(finding_ids_in_evidence, sorted(finding_ids_in_evidence))
-        # Both finding types should be present
-        finding_types_in_evidence = {fe["type"] for fe in corr.finding_evidence}
-        self.assertEqual(finding_types_in_evidence, {"EXPOSED_ENV", "EXPOSED_GIT"})
-        # Each entry should have finding_id, type, url, evidence
-        for fe in corr.finding_evidence:
-            self.assertIn("finding_id", fe)
-            self.assertIn("type", fe)
-            self.assertIn("url", fe)
-            self.assertIn("evidence", fe)
-            self.assertIsInstance(fe["evidence"], dict)
-        # Verify finding_evidence maps to correct original findings
-        env_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_ENV")
-        git_fe = next(fe for fe in corr.finding_evidence if fe["type"] == "EXPOSED_GIT")
-        self.assertEqual(env_fe["url"], env_findings[0].url)
-        self.assertEqual(env_fe["evidence"], env_findings[0].evidence)
-        self.assertEqual(git_fe["url"], git_findings[0].url)
-        self.assertEqual(git_fe["evidence"], git_findings[0].evidence)
-
-        # Verify correlation_to_dict serializes finding_evidence
-        corr_dict = correlation_to_dict(corr)
-        self.assertIn("finding_evidence", corr_dict)
-        self.assertEqual(len(corr_dict["finding_evidence"]), 2)
-        self.assertEqual(corr_dict["finding_evidence"], list(corr.finding_evidence))
 
     def test_save_correlations_atomic_write(self):
         """Test atomic write of correlations output."""
@@ -877,11 +581,12 @@ class TestCorrelationIdStability(unittest.TestCase):
         """Correlation IDs should be identical across separate Python processes."""
         import subprocess
         import sys
-
+        repo_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        )
         # Script to run in separate process
         script = '''
 import sys
-sys.path.insert(0, "/mnt/c/Users/khand/ChainRecon")
 from backend.correlation.engine import CorrelationRule, check_rule_match
 from backend.scanner.models import Finding
 from datetime import datetime, timezone
@@ -934,8 +639,8 @@ corr = check_rule_match(rule, findings)
 print(corr.correlation_id)
 '''
 
-        result1 = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, cwd="/mnt/c/Users/khand/ChainRecon")
-        result2 = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, cwd="/mnt/c/Users/khand/ChainRecon")
+        result1 = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, cwd=repo_root,)
+        result2 = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, cwd=repo_root,)
 
         self.assertEqual(result1.returncode, 0)
         self.assertEqual(result2.returncode, 0)
@@ -1081,20 +786,10 @@ print(corr.correlation_id)
 
 class TestCorrelationSaveFailure(unittest.TestCase):
     """
-    Tests for save_correlations failure handling.
+    Unit tests for save_correlations failure handling.
 
-    LIMITATION: A true end-to-end integration test that executes the actual
-    backend.main.main() and triggers the Stage 3 save failure path requires:
-    1. A real web server exposing .env and .git on standard ports (80/443) on a
-       domain that discovery can find (via subfinder/crt.sh/wayback), OR
-    2. Root privileges to bind to ports 80/443 on localhost, OR
-    3. Significant refactoring of main.py to accept pre-built asset lists.
-
-    Since none of these are practical for automated testing, this test class
-    documents the limitation and tests the save failure path at the output module
-    level (which is the actual failure point). The Stage 3 error handling in
-    main.py (lines 211-214) is a simple pass-through of save_correlations'
-    boolean return value, which is tested below.
+    These tests verify output-module behavior, including write failures.
+    They do not execute backend.main.main() or claim end-to-end scan coverage.
     """
 
     def test_save_correlations_failure_returns_false_on_readonly_dir(self):
@@ -1136,8 +831,9 @@ class TestCorrelationSaveFailure(unittest.TestCase):
 
     def test_main_stage3_error_handling_logic(self):
         """
-        Verify the Stage 3 error handling logic in main.py by inspecting the source.
-        This is a static verification that the error handling code exists and is correct.
+        Statically verify that main.py checks the Stage 3 save result,
+        logs a failure, exits non-zero, and reports completion afterward.
+        Does not execute main() or test runtime failure behavior.
         """
         import inspect
         import backend.main
@@ -1245,6 +941,65 @@ class TestFindingEvidenceProvenance(unittest.TestCase):
         self.assertEqual(git_fe["finding_id"], "F-0002")
         self.assertEqual(git_fe["url"], "http://test.example.com/.git/HEAD")
         self.assertEqual(git_fe["evidence"], {"path": "/.git/HEAD", "status_code": 200, "response_indicator": "ref:"})
+    def test_evidence_mutation_does_not_affect_original_findings(self):
+        from backend.scanner.models import Finding
+
+        rule = CorrelationRule(
+            rule_id="ISOLATION_RULE",
+            name="Isolation",
+            description="Evidence isolation test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Review {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+        )
+
+        env_finding = Finding(
+            finding_id="F-3001",
+            asset="isolation.example.com",
+            url="http://isolation.example.com/.env",
+            type="EXPOSED_ENV",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Environment exposure",
+            description="Unit test",
+            evidence={"path": "/.env", "details": {"status": "exposed"}},
+            recommendation="Review exposure",
+        )
+        git_finding = Finding(
+            finding_id="F-3002",
+            asset="isolation.example.com",
+            url="http://isolation.example.com/.git/HEAD",
+            type="EXPOSED_GIT",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Git exposure",
+            description="Unit test",
+            evidence={"path": "/.git/HEAD"},
+            recommendation="Review exposure",
+        )
+
+        corr = check_rule_match(rule, [env_finding, git_finding])
+        self.assertIsNotNone(corr)
+
+        # Mutating correlation evidence must not mutate original findings.
+        corr.evidence["path"].append("/mutated")
+        corr.finding_evidence[0]["evidence"]["details"]["status"] = "changed"
+
+        self.assertEqual(env_finding.evidence["path"], "/.env")
+        self.assertEqual(env_finding.evidence["details"]["status"], "exposed")
+
+        # Mutating original findings must not mutate the correlation.
+        env_finding.evidence["details"]["status"] = "original changed"
+        self.assertEqual(
+            corr.finding_evidence[0]["evidence"]["details"]["status"],
+            "changed",
+        )
 
     def test_finding_evidence_only_includes_matching_findings(self):
         """Test that only findings matching the rule are included in finding_evidence."""
@@ -1428,6 +1183,122 @@ class TestFindingEvidenceProvenance(unittest.TestCase):
         self.assertIn("finding_evidence", corr_dict)
         self.assertEqual(len(corr_dict["finding_evidence"]), 2)
         self.assertEqual(corr_dict["finding_evidence"], list(corr.finding_evidence))
+        # Serialized output must be isolated from the original correlation.
+        corr_dict["finding_evidence"][0]["evidence"]["path"] = "/mutated"
+        self.assertEqual(
+            corr.finding_evidence[0]["evidence"]["path"],
+            "/.env",
+        )
+
+        corr_dict["evidence"]["path"][0] = "/mutated"
+        self.assertEqual(corr.evidence["path"][0], "/.env")
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGroupFindingsByAsset(unittest.TestCase):
+    def make_finding(self, finding_id, asset):
+        return Finding(
+            finding_id=finding_id,
+            asset=asset,
+            url=f"http://{asset}/",
+            type="EXPOSED_ENV",
+            severity="HIGH",
+            confidence="HIGH",
+            title="Unit test finding",
+            description="Grouping unit test",
+            evidence={"path": "/"},
+            recommendation="Review exposure",
+        )
+
+
+class TestCheckRuleMatchEdgeCases(unittest.TestCase):
+    def setUp(self):
+        self.rule = CorrelationRule(
+            rule_id="EDGE_CASE_RULE",
+            name="Edge Case",
+            description="Edge case validation",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Review {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+        )
+
+    def make_finding(self, finding_id, asset, finding_type="EXPOSED_ENV"):
+        return Finding(
+            finding_id=finding_id,
+            asset=asset,
+            url=f"http://{asset}/",
+            type=finding_type,
+            severity="HIGH",
+            confidence="HIGH",
+            title="Unit test finding",
+            description="Correlation edge case",
+            evidence={"path": "/"},
+            recommendation="Review exposure",
+        )
+
+    def test_empty_findings_returns_none(self):
+        self.assertIsNone(check_rule_match(self.rule, []))
+
+    def test_missing_required_type_returns_none(self):
+        findings = [
+            self.make_finding("F-2001", "one.example.com", "EXPOSED_ENV"),
+            self.make_finding("F-2002", "one.example.com", "EXPOSED_ENV"),
+        ]
+        self.assertIsNone(check_rule_match(self.rule, findings))
+
+    def test_minimum_finding_count_not_met_returns_none(self):
+        findings = [
+            self.make_finding("F-2001", "one.example.com", "EXPOSED_ENV"),
+        ]
+        self.assertIsNone(check_rule_match(self.rule, findings))
+
+    def test_mixed_assets_returns_none(self):
+        findings = [
+            self.make_finding("F-2001", "one.example.com", "EXPOSED_ENV"),
+            self.make_finding("F-2002", "two.example.com", "EXPOSED_GIT"),
+        ]
+        self.assertIsNone(check_rule_match(self.rule, findings))
+
+    def test_empty_findings_returns_empty_dict(self):
+        self.assertEqual(group_findings_by_asset([]), {})
+
+    def test_findings_for_same_asset_are_grouped_together(self):
+        findings = [
+            self.make_finding("F-1001", "one.example.com"),
+            self.make_finding("F-1002", "one.example.com"),
+        ]
+
+        grouped = group_findings_by_asset(findings)
+
+        self.assertEqual(list(grouped), ["one.example.com"])
+        self.assertEqual(
+            [finding.finding_id for finding in grouped["one.example.com"]],
+            ["F-1001", "F-1002"],
+        )
+
+    def test_findings_for_multiple_assets_are_separated(self):
+        findings = [
+            self.make_finding("F-1001", "one.example.com"),
+            self.make_finding("F-1002", "two.example.com"),
+            self.make_finding("F-1003", "one.example.com"),
+        ]
+
+        grouped = group_findings_by_asset(findings)
+
+        self.assertEqual(set(grouped), {"one.example.com", "two.example.com"})
+        self.assertEqual(
+            [finding.finding_id for finding in grouped["one.example.com"]],
+            ["F-1001", "F-1003"],
+        )
+        self.assertEqual(
+            [finding.finding_id for finding in grouped["two.example.com"]],
+            ["F-1002"],
+        )

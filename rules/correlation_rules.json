@@ -1,3 +1,4 @@
+
 {
   "rules": [
     {
@@ -9,10 +10,62 @@
       "title_template": "Environment and Git Exposure on {asset}",
       "description_template": "The asset {asset} exposes both a .env configuration file and a .git directory. The .env file was confirmed accessible (HTTP 200) and may contain sensitive configuration. The .git directory was confirmed accessible with a valid Git reference indicator. The scanner has not retrieved repository contents or verified secret values. Actual contents and impact have not been verified.",
       "recommendation_template": "Remove .env and .git directories from web-accessible paths. Rotate any secrets that may have been in the exposed .env file. Review Git history for additional exposed credentials. Review access logs for potential exploitation. Configure the web server to deny access to hidden files and version control directories.",
-      "required_finding_types": ["EXPOSED_ENV", "EXPOSED_GIT"],
+      "required_finding_types": [
+        "EXPOSED_ENV",
+        "EXPOSED_GIT"
+      ],
       "min_finding_count": 2,
       "asset_grouping": "per_asset",
-      "evidence_keys": ["path", "status_code", "content_type", "response_indicator"]
+      "evidence_keys": [
+        "path",
+        "status_code",
+        "content_type",
+        "response_indicator"
+      ]
+    },
+    {
+      "rule_id": "CICD_AND_ENV_EXPOSURE",
+      "name": "CI/CD Configuration and Environment File Exposure",
+      "description": "A CI/CD configuration file and an environment configuration file are both publicly accessible on the same asset. Their co-occurrence increases the risk of exposing deployment configuration alongside potentially sensitive environment settings. Actual credentials or exploitable pipeline weaknesses have not been verified.",
+      "severity": "HIGH",
+      "confidence": "HIGH",
+      "title_template": "CI/CD and Environment Configuration Exposure on {asset}",
+      "description_template": "The asset {asset} exposes both CI/CD configuration content and an environment configuration file. The scanner detected CI/CD configuration content and confirmed the .env path returned HTTP 200. It has not verified that either file contains usable credentials or that the pipeline can be exploited.",
+      "recommendation_template": "Restrict public access to CI/CD configuration and environment files. Review both files for exposed credentials, tokens, deployment settings, and sensitive pipeline logic. Rotate credentials if exposure is confirmed. Review deployment permissions and access logs.",
+      "required_finding_types": [
+        "CICD_EXPOSURE",
+        "EXPOSED_ENV"
+      ],
+      "min_finding_count": 2,
+      "asset_grouping": "per_asset",
+      "evidence_keys": [
+        "path",
+        "content_signature",
+        "status_code",
+        "content_type"
+      ]
+    },
+    {
+      "rule_id": "BACKUP_DATABASE_AND_ENV_EXPOSURE",
+      "name": "Backup Database and Environment File Exposure",
+      "description": "A publicly accessible backup or database file and an exposed environment configuration file are present on the same asset. This combination may increase the impact of information disclosure, but the scanner has not verified database contents, usable credentials, or successful database access.",
+      "severity": "HIGH",
+      "confidence": "HIGH",
+      "title_template": "Backup Database and Environment Exposure on {asset}",
+      "description_template": "The asset {asset} exposes a backup or database file with a detected content signature and an environment configuration file returning HTTP 200. The scanner has not verified the backup contents, extracted credentials, or established that any exposed credentials grant database access.",
+      "recommendation_template": "Remove backup and database files from web-accessible locations and restrict access to environment files. Review backup contents and environment configuration securely. Rotate credentials if exposure is confirmed. Review access logs and enforce web-server restrictions on backup files.",
+      "required_finding_types": [
+        "BACKUP_DATABASE_EXPOSURE",
+        "EXPOSED_ENV"
+      ],
+      "min_finding_count": 2,
+      "asset_grouping": "per_asset",
+      "evidence_keys": [
+        "path",
+        "content_signature",
+        "status_code",
+        "content_type"
+      ]
     }
   ]
 }

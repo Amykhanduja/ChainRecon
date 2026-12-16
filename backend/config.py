@@ -152,6 +152,7 @@ EXTERNAL_SOURCE_MAX_RESPONSE_BYTES: int = 10 * 1024 * 1024  # 10 MiB limit
 # Default output file paths
 DEFAULT_ASSETS_OUTPUT: str = "data/assets/asset_list.json"
 DEFAULT_FINDINGS_OUTPUT: str = "data/findings/findings.json"
+DEFAULT_CORRELATIONS_OUTPUT: str = "data/correlations/correlations.json"
 
 _DOMAIN_REGEX = re.compile(
     r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$"
@@ -196,6 +197,7 @@ _APP_CONFIG_FIELDS = frozenset({
     "external_source_max_bytes",
     "assets_output",
     "findings_output",
+    "correlations_output",
     "log_level",
 })
 _NULLABLE_CONFIG_FIELDS = frozenset({"target_domain", "subfinder_path", "nmap_path"})
@@ -507,7 +509,7 @@ class AppConfig:
     # Output Paths
     assets_output: str = DEFAULT_ASSETS_OUTPUT
     findings_output: str = DEFAULT_FINDINGS_OUTPUT
-
+    correlations_output: str = DEFAULT_CORRELATIONS_OUTPUT
     # Logging
     log_level: str = "INFO"
 
@@ -767,6 +769,11 @@ class AppConfig:
                 self.findings_output, "findings_output", allow_none=False
             )
 
+            self.correlations_output = self._validate_path_field(
+                self.correlations_output, "correlations_output", allow_none=False
+            )
+
+
             if not isinstance(self.log_level, str) or not self.log_level.strip():
                 raise ValueError("log_level must be a non-empty string.")
             clean_level = self.log_level.strip().upper()
@@ -930,6 +937,7 @@ class AppConfig:
             "external_source_max_bytes": self.external_source_max_bytes,
             "assets_output": self.assets_output,
             "findings_output": self.findings_output,
+            "correlations_output": self.correlations_output,
             "log_level": self.log_level,
         }
 
@@ -962,6 +970,7 @@ class AppConfig:
             "external_source_max_bytes": int,
             "assets_output": str,
             "findings_output": str,
+            "correlations_output": str,
             "log_level": str,
         }
 

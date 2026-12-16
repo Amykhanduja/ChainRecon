@@ -6,9 +6,15 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from backend import config
 from backend.config import AppConfig
 from backend.logger import get_logger
+from backend.scanner.checks.backup_database_exposure import check_backup_database_exposure
+from backend.scanner.checks.cicd_exposure import check_cicd_exposure
+from backend.scanner.checks.cloud_storage_exposure import check_cloud_storage_exposure
 from backend.scanner.checks.cookie_attributes import check_cookie_attributes
 from backend.scanner.checks.cors import check_cors
+from backend.scanner.checks.debug_interfaces import check_debug_interfaces
 from backend.scanner.checks.default_pages import check_default_pages
+from backend.scanner.checks.dangerous_http_methods import check_dangerous_http_methods
+from backend.scanner.checks.exposed_api_docs import check_exposed_api_docs
 from backend.scanner.checks.directory_listing import check_directory_listing
 from backend.scanner.checks.exposed_env import check_exposed_env
 from backend.scanner.checks.exposed_git import check_exposed_git
@@ -49,6 +55,12 @@ class MisconfigurationScanner:
             check_cors,
             check_default_pages,
             check_https_enforcement,
+            check_dangerous_http_methods,
+            check_exposed_api_docs,
+            check_debug_interfaces,
+            check_backup_database_exposure,
+            check_cicd_exposure,
+            check_cloud_storage_exposure,
         ]
 
     def _extract_web_endpoint(
@@ -424,12 +436,19 @@ class MisconfigurationScanner:
                 # Provide full Stage 1 asset context and explicit scope in web_info
                 check_web_info = copy.deepcopy(web_info)
                 check_web_info["asset_metadata"] = copy.deepcopy(asset)
+                # Thread the scanner's existing validated AppConfig instance
+                # (by reference; never copied or rebuilt) so provider-mode
+                # checks (cloud storage) can pass it to safe_request().
+                # Lives outside "scope" so checks that unpack scope into
+                # safe_request() kwargs are unaffected.
+                check_web_info["app_config"] = self.config
                 check_web_info["scope"] = {
                     "authorized_domains": eff_domains,
                     "authorized_ips": eff_ips,
                     "allow_local_lab": eff_lab,
                     "local_lab_hosts": eff_lab_hosts,
                     "local_lab_networks": eff_lab_nets,
+                    "authorized_provider_domains": self.config.authorized_provider_domains,
                 }
 
                 logger.debug(f"Scanning asset: {domain} ({base_url})")

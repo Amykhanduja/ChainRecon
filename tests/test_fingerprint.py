@@ -21,6 +21,17 @@ class TestWebFingerprint(unittest.TestCase):
         techs = analyze_web_response({}, html)
         self.assertIn("WordPress (meta generator)", techs)
 
+
+    def test_wordpress_meta_detection_with_reordered_attributes(self):
+        html = '<meta content="WordPress 6.0" name="generator">'
+        techs = analyze_web_response({}, html)
+        self.assertIn("WordPress (meta generator)", techs)
+
+    def test_malformed_meta_input_does_not_trigger_wordpress(self):
+        html = "<meta " * 6400 + "x"
+        techs = analyze_web_response({}, html)
+        self.assertNotIn("WordPress (meta generator)", techs)
+
     def test_multiple_technologies(self):
         headers = {
             "Server": "nginx/1.18.0",

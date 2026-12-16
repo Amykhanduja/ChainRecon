@@ -1,5 +1,6 @@
 import re
 from typing import Dict, Any, Optional
+from urllib.parse import urlparse
 from backend.config import AppConfig
 from backend.discovery.models import Asset
 from backend.logger import get_logger
@@ -70,13 +71,28 @@ def check_cloud_storage(asset: Asset, timeout: int = 5, config: Optional[AppConf
 
     endpoint_url = asset.web.get("url") if (asset.web and asset.web.get("url")) else f"https://{asset.domain}"
 
+    # Authorization mode depends on the endpoint host:
+    # - Endpoint on a real provider domain (e.g. *.s3.amazonaws.com): the
+    #   endpoint is a third-party service, so it must be explicitly authorized
+    #   via AppConfig.authorized_provider_domains and requested with
+    #   is_provider_request=True. This never widens target scope; if no
+    #   provider domains are configured, safe_request rejects the request.
+    # - Custom/CNAME endpoint (e.g. assets.example.com fronting a bucket) or
+    #   local-lab endpoint: the host belongs to the assessed target, so it
+    #   stays under normal target-scope authorization.
+    endpoint_host = (urlparse(endpoint_url).hostname or "").lower()
+    use_provider_mode = (
+        bool(config is not None and config.authorized_provider_domains)
+        and _identify_provider_by_domain(endpoint_host) is not None
+    )
+
     # Use safe_request for HEAD request with scope enforcement and anti-SSRF
-    # Cloud storage providers must be explicitly authorized as external providers
     resp = safe_request(
         endpoint_url,
         method="HEAD",
         timeout=timeout,
         app_config=config,
+        is_provider_request=use_provider_mode,
         detailed_error=True,
     )
 

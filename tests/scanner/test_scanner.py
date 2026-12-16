@@ -6,13 +6,23 @@ import tempfile
 import threading
 import unittest
 import ssl
+import re
 
 from backend import config
 from backend.config import AppConfig
+from backend.scanner.checks.backup_database_exposure import check_backup_database_exposure
+from backend.scanner.checks.cicd_exposure import check_cicd_exposure
+from backend.scanner.checks.cloud_storage_exposure import (
+    _select_provider_mode,
+    check_cloud_storage_exposure,
+)
 from backend.scanner.checks.cookie_attributes import check_cookie_attributes
 from backend.scanner.checks.cors import check_cors
 from backend.scanner.checks.default_pages import check_default_pages
+from backend.scanner.checks.dangerous_http_methods import check_dangerous_http_methods
 from backend.scanner.checks.directory_listing import check_directory_listing
+from backend.scanner.checks.debug_interfaces import check_debug_interfaces
+from backend.scanner.checks.exposed_api_docs import check_exposed_api_docs
 from backend.scanner.checks.exposed_env import check_exposed_env
 from backend.scanner.checks.exposed_git import check_exposed_git
 from backend.scanner.checks.https_enforcement import check_https_enforcement
@@ -476,14 +486,12 @@ class TestScanner(unittest.TestCase):
                     if self.path == "/":
                         self.send_response(200)
                         self.send_header("Content-Type", "text/html")
-                        # Vulnerable cookie: missing Secure on HTTPS
-                        self.send_header("Set-Cookie", "sessionid=abc123; Path=/; HttpOnly; SameSite=Strict")
+                        self.send_header("Set-Cookie", "sessionid=abc123; Path=/")
                         self.end_headers()
-                        self.wfile.write(b"<html><body>Vulnerable TLS Test</body></html>")
+                        self.wfile.write(b"<html><body>Vulnerable Test Home</body></html>")
                     else:
                         self.send_response(404)
                         self.end_headers()
-
             # Start TLS server using SSLContext (modern approach)
             tls_server = http.server.HTTPServer(("127.0.0.1", 0), _VulnerableTLSTestHandler)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -1009,9 +1017,662 @@ class TestScanner(unittest.TestCase):
             )
             self.assertEqual([f.asset for f in findings], ["127.0.0.1", "127.0.0.1", "localhost"])
 
+    def test_backup_database_exposure_detected(self):
+        """Test detection of publicly accessible backup files."""
+        class _BackupTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/backup.sql":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/sql")
+                    self.end_headers()
+                    self.wfile.write(b"CREATE TABLE users (...)")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _BackupTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            findings = check_backup_database_exposure(
+                f"127.0.0.1:{port}",
+                {
+                    "url": f"http://127.0.0.1:{port}",
+                    "app_config": test_config,
+                },
+                {},
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].title, "Publicly Accessible Backup or Database File")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_backup_database_exposure_ignores_generic_html_keywords(self):
+        """Ordinary HTML containing generic backup keywords must not trigger."""
+        class _GenericHtmlHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/backup.sql":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body>SQL dump PK CREATE TABLE "
+                        b"are mentioned in this documentation.</body></html>"
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 0), _GenericHtmlHandler
+        )
+        port = server.server_port
+        thread = threading.Thread(
+            target=server.serve_forever, daemon=True
+        )
+        thread.start()
+
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_backup_database_exposure(
+                    f"127.0.0.1:{port}",
+                    {"url": f"http://127.0.0.1:{port}"},
+                    {},
+                )
+
+            self.assertEqual(findings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_backup_database_exposure_ignores_incidental_sql_documentation(self):
+        """SQL keywords mentioned in prose must not trigger a finding."""
+        class _DocumentationHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/backup.sql":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"Documentation example:\n"
+                        b"CREATE TABLE users (...) is discussed here.\n"
+                        b"INSERT INTO users VALUES (...) is another example.\n"
+                        b"These are explanatory examples, not a database dump.\n"
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 0), _DocumentationHandler
+        )
+        port = server.server_port
+        thread = threading.Thread(
+            target=server.serve_forever, daemon=True
+        )
+        thread.start()
+
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_backup_database_exposure(
+                    f"127.0.0.1:{port}",
+                    {"url": f"http://127.0.0.1:{port}"},
+                    {},
+                )
+
+            self.assertEqual(findings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_detected(self):
+        """Test detection of publicly accessible CI/CD configuration files."""
+        class _CICDTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/.gitlab-ci.yml":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/yaml")
+                    self.end_headers()
+                    self.wfile.write(b"stages:\n  - build\n  - test\n\njob1:\n  script: echo hello")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CICDTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}", {"url": f"http://127.0.0.1:{port}","app_config": test_config,}, {}
+                )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].title, "Publicly Accessible CI/CD Configuration File")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_github_actions(self):
+        """Test detection of publicly accessible GitHub Actions workflow."""
+        class _GitHubActionsTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/.github/workflows/ci.yml":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/yaml")
+                    self.end_headers()
+                    self.wfile.write(b"name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v3")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _GitHubActionsTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}", {"url": f"http://127.0.0.1:{port}","app_config": test_config}, {}
+                )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].title, "Publicly Accessible CI/CD Configuration File")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_jenkinsfile(self):
+        """Test detection of publicly accessible Jenkinsfile."""
+        class _JenkinsTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/Jenkinsfile":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"pipeline {\n  agent any\n  stages {\n    stage('Build') {\n      steps { echo 'Building' }\n    }\n  }\n}")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _JenkinsTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}", {"url": f"http://127.0.0.1:{port}", "app_config": test_config}, {}
+                )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].title, "Publicly Accessible CI/CD Configuration File")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_not_triggered_on_404(self):
+        """Test that 404 responses do not trigger findings."""
+        class _CleanTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CleanTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}", {"url": f"http://127.0.0.1:{port}","app_config": test_config,}, {}
+                )
+            self.assertEqual(len(findings), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_not_triggered_without_signature(self):
+        """Test that 200 responses without CI/CD signatures do not trigger findings."""
+        class _FalsePositiveTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/.gitlab-ci.yml":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/yaml")
+                    self.end_headers()
+                    self.wfile.write(b"some random content that is not a CI/CD config")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _FalsePositiveTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}", {"url": f"http://127.0.0.1:{port}","app_config": test_config,}, {}
+                )
+            self.assertEqual(len(findings), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cicd_exposure_ignores_generic_yaml_keywords(self):
+        class _GenericYAMLHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/.gitlab-ci.yml":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/yaml")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"name: application\n"
+                        b"jobs: documentation\n"
+                        b"steps: explanation\n"
+                        b"run: documentation only\n"
+                        b"image: nginx\n"
+                        b"script: documentation only\n"
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _GenericYAMLHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}",
+                    {"url": f"http://127.0.0.1:{port}","app_config": test_config,},
+                    {},
+                )
+
+            self.assertEqual(findings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+    def test_cicd_exposure_ignores_generic_github_yaml_keywords(self):
+        class _GenericGitHubYAMLHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/.github/workflows/ci.yml":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/yaml")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"name: application\n"
+                        b"jobs: documentation\n"
+                        b"steps: explanation\n"
+                        b"run: documentation only\n"
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 0), _GenericGitHubYAMLHandler
+        )
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            test_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cicd_exposure(
+                    f"127.0.0.1:{port}",
+                    {"url": f"http://127.0.0.1:{port}","app_config": test_config,},
+                    {},
+                )
+
+            self.assertEqual(findings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+    def test_cloud_storage_exposure_azure_public_header(self):
+        """Test Azure public bucket detected via x-ms-blob-public-access header."""
+        class _CloudTestHandler(http.server.BaseHTTPRequestHandler):
+            requests = []
+            def log_message(self, format, *args): pass
+            def do_HEAD(self):
+                self.requests.append(("HEAD", self.path))
+                self.send_response(200)
+                self.send_header("x-ms-blob-public-access", "container")
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CloudTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cloud_storage_exposure(
+                    "127.0.0.1",
+                    {"url": f"http://127.0.0.1:{port}", "scope": {}},
+                    {"cloud_storage": {"detected": True, "provider": "Azure Blob Storage", "endpoint": f"http://127.0.0.1:{port}"}}
+                )
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0].type, "CLOUD_STORAGE_EXPOSURE")
+            self.assertIn("x-ms-blob-public-access", findings[0].evidence.get("signature", ""))
+            # Verify only HEAD was sent
+            self.assertEqual(len(_CloudTestHandler.requests), 1)
+            self.assertEqual(_CloudTestHandler.requests[0][0], "HEAD")
+        finally:
+            server.shutdown()
+            server.server_close()
+            _CloudTestHandler.requests = []
+
+    def test_cloud_storage_exposure_s3_head_only_no_get(self):
+        """Test S3: HEAD 200 alone does NOT confirm exposure; no GET sent."""
+        class _CloudTestHandler(http.server.BaseHTTPRequestHandler):
+            requests = []
+            def log_message(self, format, *args): pass
+            def do_HEAD(self):
+                self.requests.append(("HEAD", self.path))
+                self.send_response(200)
+                self.end_headers()
+            def do_GET(self):
+                self.requests.append(("GET", self.path))
+                self.send_response(200)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CloudTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cloud_storage_exposure(
+                    "127.0.0.1",
+                    {"url": f"http://127.0.0.1:{port}", "scope": {}},
+                    {"cloud_storage": {"detected": True, "provider": "AWS S3", "endpoint": f"http://127.0.0.1:{port}"}}
+                )
+            # HEAD 200 is NOT sufficient for S3 exposure confirmation
+            self.assertEqual(len(findings), 0)
+            # Verify only HEAD was sent, NO GET
+            self.assertEqual(len(_CloudTestHandler.requests), 1)
+            self.assertEqual(_CloudTestHandler.requests[0][0], "HEAD")
+            self.assertEqual(_CloudTestHandler.requests[0][1], "/")
+        finally:
+            server.shutdown()
+            server.server_close()
+            _CloudTestHandler.requests = []
+
+    def test_cloud_storage_exposure_private(self):
+        """Test private bucket (403) is not reported."""
+        class _CloudTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args): pass
+            def do_HEAD(self):
+                self.send_response(403)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CloudTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cloud_storage_exposure(
+                    "127.0.0.1",
+                    {"url": f"http://127.0.0.1:{port}", "scope": {}},
+                    {"cloud_storage": {"detected": True, "provider": "AWS S3", "endpoint": f"http://127.0.0.1:{port}"}}
+                )
+            self.assertEqual(len(findings), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cloud_storage_exposure_not_found(self):
+        """Test 404 is not reported."""
+        class _CloudTestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args): pass
+            def do_HEAD(self):
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CloudTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cloud_storage_exposure(
+                    "127.0.0.1",
+                    {"url": f"http://127.0.0.1:{port}", "scope": {}},
+                    {"cloud_storage": {"detected": True, "provider": "AWS S3", "endpoint": f"http://127.0.0.1:{port}"}}
+                )
+            self.assertEqual(len(findings), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cloud_storage_exposure_gcs_head_only_no_get(self):
+        """Test GCS: HEAD 200 alone does NOT confirm exposure; no GET sent."""
+        class _CloudTestHandler(http.server.BaseHTTPRequestHandler):
+            requests = []
+            def log_message(self, format, *args): pass
+            def do_HEAD(self):
+                self.requests.append(("HEAD", self.path))
+                self.send_response(200)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CloudTestHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_cloud_storage_exposure(
+                    "127.0.0.1",
+                    {"url": f"http://127.0.0.1:{port}", "scope": {}},
+                    {"cloud_storage": {"detected": True, "provider": "Google Cloud Storage", "endpoint": f"http://127.0.0.1:{port}"}}
+                )
+            self.assertEqual(len(findings), 0)
+            self.assertEqual(len(_CloudTestHandler.requests), 1)
+            self.assertEqual(_CloudTestHandler.requests[0][0], "HEAD")
+        finally:
+            server.shutdown()
+            server.server_close()
+            _CloudTestHandler.requests = []
+
     # ------------------------------------------------------------------
-    # Repeated run_scan() & Exception Isolation Tests
+    # H1: provider-mode AppConfig propagation (no external network, no mocks)
     # ------------------------------------------------------------------
+
+    def test_select_provider_mode_anchored_classification(self):
+        """Real provider hosts select provider mode; substring spoofs do not."""
+        cfg = AppConfig(
+            authorized_provider_domains=(
+                "bucket.s3.amazonaws.com",
+                "storage.googleapis.com",
+                "acct.blob.core.windows.net",
+            )
+        )
+        # Anchored Stage 1 classification hits (s3 variants, GCS, Azure)
+        self.assertTrue(_select_provider_mode("https://bucket.s3.amazonaws.com/", cfg))
+        self.assertTrue(_select_provider_mode("https://bucket.s3-website.amazonaws.com/", cfg))
+        self.assertTrue(_select_provider_mode("https://bucket.storage.googleapis.com/", cfg))
+        self.assertTrue(_select_provider_mode("https://acct.blob.core.windows.net/", cfg))
+        # Stage 1's anchored regex matches a single segment after ".s3-";
+        # multi-hyphen regional and dotted-regional forms are NOT classified
+        # (pre-existing Stage 1 behavior, reused unchanged -> fail-closed)
+        self.assertFalse(_select_provider_mode("https://bucket.s3-us-west-2.amazonaws.com/", cfg))
+        self.assertFalse(_select_provider_mode("https://bucket.s3.us-west-2.amazonaws.com/", cfg))
+        # Substring spoofs must NOT select provider mode (anchored regexes)
+        self.assertFalse(_select_provider_mode("https://bucket.s3.amazonaws.com.evil.example/", cfg))
+        self.assertFalse(_select_provider_mode("https://fakeblob.core.windows.net.evil.example/", cfg))
+        self.assertFalse(_select_provider_mode("https://storage.googleapis.com.evil.example/", cfg))
+        # Bare provider apex domains / custom CNAME hosts are not classified
+        self.assertFalse(_select_provider_mode("https://s3.amazonaws.com/", cfg))
+        self.assertFalse(_select_provider_mode("https://assets.example.com/", cfg))
+        # Missing/invalid endpoint hostnames fail closed
+        self.assertFalse(_select_provider_mode("", cfg))
+        self.assertFalse(_select_provider_mode("not-a-url", cfg))
+        self.assertFalse(_select_provider_mode(None, cfg))
+
+    def test_select_provider_mode_requires_valid_authorized_config(self):
+        """Provider mode needs this AppConfig's authorized_provider_domains."""
+        endpoint = "https://bucket.s3.amazonaws.com/"
+        # No provider authorization configured -> never provider mode
+        self.assertFalse(_select_provider_mode(endpoint, AppConfig()))
+        # No AppConfig at all -> never provider mode
+        self.assertFalse(_select_provider_mode(endpoint, None))
+        # Wrong type -> never provider mode
+        self.assertFalse(_select_provider_mode(endpoint, {"authorized_provider_domains": ("bucket.s3.amazonaws.com",)}))
+
+    def test_cloud_provider_mode_rejected_without_authorization(self):
+        """Provider-classified endpoint without authorization yields no finding.
+
+        The check must fail closed: with no threaded AppConfig (or one
+        without authorized_provider_domains) it must not issue a provider
+        request. safe_request rejects provider mode without AppConfig
+        before any DNS/socket use, so nothing here leaves the process.
+        """
+        azure_asset = {
+            "cloud_storage": {
+                "detected": True,
+                "provider": "Azure Blob Storage",
+                "endpoint": "https://acct.blob.core.windows.net/",
+            }
+        }
+        # No app_config threaded, no provider authorization anywhere
+        findings = check_cloud_storage_exposure(
+            "example.com",
+            {"url": "https://example.com/", "scope": {}},
+            azure_asset,
+        )
+        self.assertEqual(findings, [])
+        # AppConfig threaded but without authorized_provider_domains
+        findings = check_cloud_storage_exposure(
+            "example.com",
+            {"url": "https://example.com/", "scope": {}, "app_config": AppConfig()},
+            azure_asset,
+        )
+        self.assertEqual(findings, [])
+
+    def test_run_scan_threads_validated_app_config_instance(self):
+        """run_scan must thread the scanner's own validated AppConfig instance.
+
+        Uses a local-lab Azure endpoint (normal scope) and verifies the
+        check received the identical AppConfig object that was passed to
+        the scanner constructor, propagated through run_scan's web_info.
+        """
+        captured = {}
+
+        class _CaptureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+            def do_HEAD(self):
+                self.send_response(403)
+                self.end_headers()
+
+        def _capture_check(domain, web_info, asset):
+            captured["app_config"] = web_info.get("app_config")
+            captured["scope"] = web_info.get("scope", {})
+            return []
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                path = os.path.join(tmpdir, "assets.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "assets": [
+                                {
+                                    "domain": "127.0.0.1",
+                                    "web": {
+                                        "available": True,
+                                        "protocol": "http",
+                                        "port": port,
+                                    },
+                                }
+                            ]
+                        },
+                        f,
+                    )
+                cfg = AppConfig(
+                    allow_local_lab=True,
+                    local_lab_allowed_hosts=("127.0.0.1",),
+                    authorized_provider_domains=("bucket.s3.amazonaws.com",),
+                )
+                scanner = MisconfigurationScanner(path, config=cfg)
+                scanner.checks = [_capture_check]
+                scanner.run_scan()
+            # The identical validated instance reaches checks via web_info
+            self.assertIs(captured["app_config"], cfg)
+            self.assertIs(captured["app_config"], scanner.config)
+            # Existing scope channel is unchanged
+            self.assertEqual(
+                captured["scope"].get("authorized_provider_domains"),
+                ("bucket.s3.amazonaws.com",),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_repeated_run_scan_resets_state_and_ids(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "assets.json")
@@ -1935,6 +2596,1178 @@ class TestHttpsEnforcement(unittest.TestCase):
         # CERTIFICATE_VALIDATION_FAILURE no longer inferred from subject==issuer
         cert_fail = [f for f in findings if f.type == "CERTIFICATE_VALIDATION_FAILURE"]
         self.assertEqual(len(cert_fail), 0)
+
+
+# ------------------------------------------------------------------
+# Dangerous HTTP Methods Tests
+# ------------------------------------------------------------------
+
+class _DangerousMethodsHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler advertising dangerous methods in Allow header."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_OPTIONS(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            # Advertise dangerous methods
+            self.send_header("Allow", "GET, HEAD, POST, OPTIONS, TRACE, PUT, DELETE, PATCH")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body>Dangerous Methods Test</body></html>")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _SafeMethodsHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler with only safe methods in Allow header."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_OPTIONS(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            # Only safe methods
+            self.send_header("Allow", "GET, HEAD, POST, OPTIONS")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body>Safe Methods Test</body></html>")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _NoAllowHeaderHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler with no Allow header on OPTIONS."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_OPTIONS(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            # No Allow header
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body>No Allow Header Test</body></html>")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _OptionsNotSupportedHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler that returns 405 for OPTIONS."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_OPTIONS(self):
+        if self.path == "/":
+            self.send_response(405)
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body>Options Not Supported Test</body></html>")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+# ------------------------------------------------------------------
+# Exposed API Documentation Test Handlers
+# ------------------------------------------------------------------
+class _ApiDocsSwaggerHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving Swagger UI at /swagger/"""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path == "/swagger/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/swagger/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Swagger UI</title></head>
+<body>
+<div id="swagger-ui"></div>
+<script src="swagger-ui-bundle.js"></script>
+<script>
+  window.ui = SwaggerUIBundle({
+    url: '/openapi.json',
+    dom_id: '#swagger-ui',
+  });
+</script>
+</body>
+</html>""")
+        elif self.path == "/swagger-ui/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Swagger UI</title></head>
+<body>
+<div id="swagger-ui"></div>
+<script src="swagger-ui-bundle.js"></script>
+<script>
+  window.ui = SwaggerUIBundle({
+    url: '/openapi.json',
+    dom_id: '#swagger-ui',
+  });
+</script>
+</body>
+</html>""")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _ApiDocsOpenApiHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving OpenAPI JSON/YAML specs."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path in ("/openapi.json", "/openapi.yaml", "/api-docs/openapi.json", "/v3/api-docs"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        openapi_spec = {
+            "openapi": "3.0.0",
+            "info": {
+                "title": "Test API",
+                "version": "1.0.0"
+            },
+            "paths": {
+                "/users": {
+                    "get": {
+                        "summary": "Get users",
+                        "responses": {"200": {"description": "OK"}}
+                    }
+                }
+            }
+        }
+        import json
+        yaml_spec = "openapi: 3.0.0\ninfo:\n  title: Test API\n  version: '1.0.0'\npaths:\n  /users:\n    get:\n      summary: Get users\n      responses:\n        '200':\n          description: OK\n"
+        if self.path == "/openapi.json":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(openapi_spec).encode())
+        elif self.path == "/openapi.yaml":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/yaml")
+            self.end_headers()
+            self.wfile.write(yaml_spec.encode())
+        elif self.path == "/api-docs/openapi.json":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(openapi_spec).encode())
+        elif self.path == "/v3/api-docs":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(openapi_spec).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _ApiDocsReDocHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving ReDoc at /redoc/"""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path == "/redoc/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/redoc/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>ReDoc</title></head>
+<body>
+<redoc spec-url="/openapi.json"></redoc>
+<script src="https://cdn.jsdelivr.net/npm/redoc@next/bundles/redoc.standalone.js"></script>
+</body>
+</html>""")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _ApiDocs404Handler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler returning 404 for all API docs paths."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(404)
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_response(404)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Not Found")
+
+
+class _ApiDocsInaccessibleHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler that refuses connection (simulates inaccessible endpoint)."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(403)
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_response(403)
+        self.end_headers()
+
+
+class TestExposedApiDocs(unittest.TestCase):
+    """Integration tests for Exposed API Documentation Misconfiguration Check."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.swagger_server = http.server.HTTPServer(("127.0.0.1", 0), _ApiDocsSwaggerHandler)
+        cls.swagger_port = cls.swagger_server.server_port
+        cls.swagger_thread = threading.Thread(
+            target=cls.swagger_server.serve_forever, daemon=True
+        )
+        cls.swagger_thread.start()
+
+        cls.openapi_server = http.server.HTTPServer(("127.0.0.1", 0), _ApiDocsOpenApiHandler)
+        cls.openapi_port = cls.openapi_server.server_port
+        cls.openapi_thread = threading.Thread(
+            target=cls.openapi_server.serve_forever, daemon=True
+        )
+        cls.openapi_thread.start()
+
+        cls.redoc_server = http.server.HTTPServer(("127.0.0.1", 0), _ApiDocsReDocHandler)
+        cls.redoc_port = cls.redoc_server.server_port
+        cls.redoc_thread = threading.Thread(
+            target=cls.redoc_server.serve_forever, daemon=True
+        )
+        cls.redoc_thread.start()
+
+        cls.not_found_server = http.server.HTTPServer(("127.0.0.1", 0), _ApiDocs404Handler)
+        cls.not_found_port = cls.not_found_server.server_port
+        cls.not_found_thread = threading.Thread(
+            target=cls.not_found_server.serve_forever, daemon=True
+        )
+        cls.not_found_thread.start()
+
+        cls.inaccessible_server = http.server.HTTPServer(("127.0.0.1", 0), _ApiDocsInaccessibleHandler)
+        cls.inaccessible_port = cls.inaccessible_server.server_port
+        cls.inaccessible_thread = threading.Thread(
+            target=cls.inaccessible_server.serve_forever, daemon=True
+        )
+        cls.inaccessible_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        for srv in (
+            cls.swagger_server, cls.openapi_server, cls.redoc_server,
+            cls.not_found_server, cls.inaccessible_server
+        ):
+            srv.shutdown()
+            srv.server_close()
+
+    def test_swagger_ui_detected(self):
+        """Test detection of Swagger UI at /swagger/ and /swagger-ui/."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_exposed_api_docs(
+                f"127.0.0.1:{self.swagger_port}",
+                {"protocol": "http", "port": self.swagger_port, "url": f"http://127.0.0.1:{self.swagger_port}/"}
+            )
+        # Should find Swagger UI at /swagger/ and /swagger-ui/
+        swagger_findings = [f for f in findings if f.type == "EXPOSED_API_DOCUMENTATION"]
+        self.assertGreaterEqual(len(swagger_findings), 2)
+        doc_types = {f.evidence.get("documentation_type") for f in swagger_findings}
+        self.assertIn("swagger_ui", doc_types)
+        for f in swagger_findings:
+            # Swagger UI has MEDIUM severity (interactive UI exposure)
+            self.assertEqual(f.severity, "MEDIUM")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("documentation_type", f.evidence)
+            self.assertIn("path", f.evidence)
+            # For UI docs, evidence has title_snippet instead of evidence_snippet
+            self.assertTrue("title_snippet" in f.evidence or "evidence_snippet" in f.evidence)
+
+    def test_openapi_json_detected(self):
+        """Test detection of OpenAPI JSON spec."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_exposed_api_docs(
+                f"127.0.0.1:{self.openapi_port}",
+                {"protocol": "http", "port": self.openapi_port, "url": f"http://127.0.0.1:{self.openapi_port}/"}
+            )
+        openapi_findings = [f for f in findings if f.type == "EXPOSED_API_DOCUMENTATION"]
+        self.assertGreaterEqual(len(openapi_findings), 2)
+        doc_types = {f.evidence.get("documentation_type") for f in openapi_findings}
+        self.assertIn("openapi_json", doc_types)
+        self.assertIn("openapi_yaml", doc_types)
+        for f in openapi_findings:
+            # OpenAPI spec (JSON/YAML) has LOW severity (raw spec, no interactive UI)
+            self.assertEqual(f.severity, "LOW")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("documentation_type", f.evidence)
+            self.assertIn("path", f.evidence)
+            # For raw specs, evidence has indicators_found/openapi_version instead of evidence_snippet
+            self.assertTrue("indicators_found" in f.evidence or "openapi_version" in f.evidence or "evidence_snippet" in f.evidence)
+
+    def test_redoc_detected(self):
+        """Test detection of ReDoc UI."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_exposed_api_docs(
+                f"127.0.0.1:{self.redoc_port}",
+                {"protocol": "http", "port": self.redoc_port, "url": f"http://127.0.0.1:{self.redoc_port}/"}
+            )
+        redoc_findings = [f for f in findings if f.type == "EXPOSED_API_DOCUMENTATION"]
+        self.assertEqual(len(redoc_findings), 1)
+        self.assertEqual(redoc_findings[0].evidence.get("documentation_type"), "redoc")
+        # ReDoc has MEDIUM severity (interactive UI exposure)
+        self.assertEqual(redoc_findings[0].severity, "MEDIUM")
+        self.assertEqual(redoc_findings[0].confidence, "HIGH")
+
+    def test_404_responses_no_findings(self):
+        """Test that 404 responses for API docs paths generate no findings."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_exposed_api_docs(
+                f"127.0.0.1:{self.not_found_port}",
+                {"protocol": "http", "port": self.not_found_port, "url": f"http://127.0.0.1:{self.not_found_port}/"}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_inaccessible_endpoints_no_findings(self):
+        """Test that inaccessible endpoints (403) generate no findings."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_exposed_api_docs(
+                f"127.0.0.1:{self.inaccessible_port}",
+                {"protocol": "http", "port": self.inaccessible_port, "url": f"http://127.0.0.1:{self.inaccessible_port}/"}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_scanner_includes_exposed_api_docs(self):
+        """Test that MisconfigurationScanner runs exposed API docs check."""
+        raw_assets = {
+            "assets": [
+                {
+                    "domain": "127.0.0.1",
+                    "web": {
+                        "available": True,
+                        "protocol": "http",
+                        "port": self.swagger_port,
+                        "url": f"http://127.0.0.1:{self.swagger_port}/",
+                    },
+                },
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asset_path = os.path.join(tmpdir, "asset_list.json")
+            with open(asset_path, "w", encoding="utf-8") as f:
+                json.dump(raw_assets, f)
+
+            scanner_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            scanner = MisconfigurationScanner(asset_path, config=scanner_config)
+            scanner.checks = [check_exposed_api_docs]
+            findings = scanner.run_scan()
+
+        # Should find Swagger UI findings
+        api_docs_findings = [f for f in findings if f.type == "EXPOSED_API_DOCUMENTATION"]
+        self.assertGreaterEqual(len(api_docs_findings), 2)
+        doc_types = {f.evidence.get("documentation_type") for f in api_docs_findings}
+        self.assertIn("swagger_ui", doc_types)
+        self.assertTrue(all(f.asset == "127.0.0.1" for f in api_docs_findings))
+
+
+class TestDangerousHttpMethods(unittest.TestCase):
+    """Integration tests for Dangerous HTTP Methods Misconfiguration Check."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dangerous_server = http.server.HTTPServer(("127.0.0.1", 0), _DangerousMethodsHandler)
+        cls.dangerous_port = cls.dangerous_server.server_port
+        cls.dangerous_thread = threading.Thread(
+            target=cls.dangerous_server.serve_forever, daemon=True
+        )
+        cls.dangerous_thread.start()
+
+        cls.safe_server = http.server.HTTPServer(("127.0.0.1", 0), _SafeMethodsHandler)
+        cls.safe_port = cls.safe_server.server_port
+        cls.safe_thread = threading.Thread(
+            target=cls.safe_server.serve_forever, daemon=True
+        )
+        cls.safe_thread.start()
+
+        cls.no_allow_server = http.server.HTTPServer(("127.0.0.1", 0), _NoAllowHeaderHandler)
+        cls.no_allow_port = cls.no_allow_server.server_port
+        cls.no_allow_thread = threading.Thread(
+            target=cls.no_allow_server.serve_forever, daemon=True
+        )
+        cls.no_allow_thread.start()
+
+        cls.options_fail_server = http.server.HTTPServer(("127.0.0.1", 0), _OptionsNotSupportedHandler)
+        cls.options_fail_port = cls.options_fail_server.server_port
+        cls.options_fail_thread = threading.Thread(
+            target=cls.options_fail_server.serve_forever, daemon=True
+        )
+        cls.options_fail_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        for srv in (
+            cls.dangerous_server, cls.safe_server,
+            cls.no_allow_server, cls.options_fail_server
+        ):
+            srv.shutdown()
+            srv.server_close()
+
+    def test_dangerous_methods_detected(self):
+        """Test detection of dangerous methods in Allow header."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_dangerous_http_methods(
+                f"127.0.0.1:{self.dangerous_port}",
+                {"protocol": "http", "port": self.dangerous_port, "url": f"http://127.0.0.1:{self.dangerous_port}/"}
+            )
+        # Should find TRACE, PUT, DELETE, PATCH
+        self.assertEqual(len(findings), 4)
+        finding_methods = {f.evidence["advertised_method"] for f in findings}
+        self.assertEqual(finding_methods, {"TRACE", "PUT", "DELETE", "PATCH"})
+        for f in findings:
+            self.assertEqual(f.type, "DANGEROUS_HTTP_METHOD_ADVERTISED")
+            self.assertEqual(f.severity, "MEDIUM")
+            self.assertEqual(f.confidence, "LOW")
+            self.assertIn("advertised_method", f.evidence)
+            self.assertIn("allow_header", f.evidence)
+            self.assertIn("detection_method", f.evidence)
+            self.assertEqual(f.evidence["detection_method"], "OPTIONS_Allow_header")
+
+    def test_safe_methods_no_findings(self):
+        """Test no findings when only safe methods are advertised."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_dangerous_http_methods(
+                f"127.0.0.1:{self.safe_port}",
+                {"protocol": "http", "port": self.safe_port, "url": f"http://127.0.0.1:{self.safe_port}/"}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_no_allow_header_no_findings(self):
+        """Test no findings when Allow header is missing."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_dangerous_http_methods(
+                f"127.0.0.1:{self.no_allow_port}",
+                {"protocol": "http", "port": self.no_allow_port, "url": f"http://127.0.0.1:{self.no_allow_port}/"}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_options_not_supported_no_findings(self):
+        """Test no findings when OPTIONS returns 405 (not supported)."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_dangerous_http_methods(
+                f"127.0.0.1:{self.options_fail_port}",
+                {"protocol": "http", "port": self.options_fail_port, "url": f"http://127.0.0.1:{self.options_fail_port}/"}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_scanner_includes_dangerous_http_methods(self):
+        """Test that MisconfigurationScanner runs dangerous HTTP methods check."""
+        raw_assets = {
+            "assets": [
+                {
+                    "domain": "127.0.0.1",
+                    "web": {
+                        "available": True,
+                        "protocol": "http",
+                        "port": self.dangerous_port,
+                        "url": f"http://127.0.0.1:{self.dangerous_port}/",
+                    },
+                },
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asset_path = os.path.join(tmpdir, "asset_list.json")
+            with open(asset_path, "w", encoding="utf-8") as f:
+                json.dump(raw_assets, f)
+
+            scanner_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            scanner = MisconfigurationScanner(asset_path, config=scanner_config)
+            scanner.checks = [check_dangerous_http_methods]
+            findings = scanner.run_scan()
+
+        # Should find 4 dangerous methods
+        self.assertEqual(len(findings), 4)
+        finding_methods = {f.evidence["advertised_method"] for f in findings}
+        self.assertEqual(finding_methods, {"TRACE", "PUT", "DELETE", "PATCH"})
+        self.assertTrue(all(f.asset == "127.0.0.1" for f in findings))
+        self.assertTrue(all(f.type == "DANGEROUS_HTTP_METHOD_ADVERTISED" for f in findings))
+
+
+# ------------------------------------------------------------------
+# Debug Interfaces Exposure Tests
+# ------------------------------------------------------------------
+
+class _DebugWerkzeugHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving Werkzeug/Flask Debugger at /console."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path == "/console":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/console":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Werkzeug Debugger</title></head>
+<body>
+<h1>Werkzeug Debugger</h1>
+<p>Interactive Console with PIN protection</p>
+<pre>Traceback (most recent call last):...</pre>
+</body>
+</html>""")
+        elif self.path == "/debugger/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Flask Debugger</title></head>
+<body>
+<h1>Flask Debugger</h1>
+<div id="console">Interactive debugger</div>
+</body>
+</html>""")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _DebugDjangoHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving Django Debug Page at /__debug__/."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path == "/__debug__/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/__debug__/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Django Debug Page</title></head>
+<body>
+<h1>Debug Page</h1>
+<p>Exception Type: ValueError</p>
+<p>Exception Value: Test error</p>
+<h2>Request information</h2>
+<p>GET: {}</p>
+<h2>Settings</h2>
+<p>DEBUG: True</p>
+</body>
+</html>""")
+        elif self.path == "/debug/":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>Django Debug</title></head>
+<body>
+<h1>Django Debug</h1>
+<h2>SQL Queries</h2>
+<p>SELECT * FROM users;</p>
+</body>
+</html>""")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _DebugSpringActuatorHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving Spring Boot Actuator endpoints."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path in ("/actuator", "/actuator/health", "/actuator/env", "/actuator/info"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        import json
+        if self.path == "/actuator":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "_links": {
+                    "health": {"href": "/actuator/health"},
+                    "env": {"href": "/actuator/env"},
+                    "info": {"href": "/actuator/info"},
+                    "metrics": {"href": "/actuator/metrics"},
+                    "beans": {"href": "/actuator/beans"}
+                }
+            }).encode())
+        elif self.path == "/actuator/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "UP", "components": {"db": {"status": "UP"}}}).encode())
+        elif self.path == "/actuator/env":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "activeProfiles": ["prod"],
+                "propertySources": [{"name": "systemProperties", "properties": {"user.home": {"value": "/home/user"}}}]
+            }).encode())
+        elif self.path == "/actuator/info":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"build": {"version": "1.0.0"}, "git": {"commit": "abc123"}}).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _DebugPhpHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving PHP info page."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path == "/phpinfo.php":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/phpinfo.php":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"""<!DOCTYPE html>
+<html>
+<head><title>PHP Info</title></head>
+<body>
+<h1>PHP Version 8.1.0</h1>
+<table>
+<tr><th>PHP Credits</th></tr>
+<tr><td>Zend Engine</td><td>3.4.0</td></tr>
+<tr><th>Loaded Modules</th></tr>
+<tr><td>Core</td><td>enabled</td></tr>
+<tr><th>PHP Info</th></tr>
+<tr><td>Build Date</td><td>Jan 1 2024</td></tr>
+</table>
+</body>
+</html>""")
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _DebugNodeHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving Node.js debug interface."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path in ("/debug", "/__debug", "/.well-known/node-debug"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        import json
+        if self.path == "/debug":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "type": "node",
+                "v8Version": "10.2.0",
+                "debugPort": 9229,
+                "inspector": "v8 inspector"
+            }).encode())
+        elif self.path == "/__debug":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "express": "4.18.0",
+                "v8Inspector": True
+            }).encode())
+        elif self.path == "/.well-known/node-debug":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "nodeDebug": True,
+                "inspectorPort": 9229
+            }).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _DebugGenericHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler serving generic debug endpoints."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        if self.path in ("/diagnostics", "/status", "/info", "/healthz"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_GET(self):
+        import json
+        if self.path == "/diagnostics":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "diagnostics": True,
+                "systemInformation": {"cpu": "Intel i7", "memory": "16GB"},
+                "environmentVariables": {"PATH": "/usr/bin"}
+            }).encode())
+        elif self.path == "/status":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok", "debug_mode": True}).encode())
+        elif self.path == "/info":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"info": "internal", "config": {"db": "localhost"}}).encode())
+        elif self.path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"healthz": "ok"}).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+class _Debug404Handler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler returning 404 for all debug paths."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(404)
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_response(404)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Not Found")
+
+
+class _DebugInaccessibleHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP handler that returns 403 for all debug paths."""
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_HEAD(self):
+        self.send_response(403)
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_response(403)
+        self.end_headers()
+
+
+class TestDebugInterfaces(unittest.TestCase):
+    """Integration tests for Debug Interfaces Exposure Check."""
+    def setUp(self):
+        self.test_config = AppConfig(
+            target_domain="127.0.0.1",
+            allow_local_lab=True,
+        )
+    @classmethod
+    def setUpClass(cls):
+        cls.werkzeug_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugWerkzeugHandler)
+        cls.werkzeug_port = cls.werkzeug_server.server_port
+        cls.werkzeug_thread = threading.Thread(
+            target=cls.werkzeug_server.serve_forever, daemon=True
+        )
+        cls.werkzeug_thread.start()
+
+        cls.django_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugDjangoHandler)
+        cls.django_port = cls.django_server.server_port
+        cls.django_thread = threading.Thread(
+            target=cls.django_server.serve_forever, daemon=True
+        )
+        cls.django_thread.start()
+
+        cls.spring_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugSpringActuatorHandler)
+        cls.spring_port = cls.spring_server.server_port
+        cls.spring_thread = threading.Thread(
+            target=cls.spring_server.serve_forever, daemon=True
+        )
+        cls.spring_thread.start()
+
+        cls.php_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugPhpHandler)
+        cls.php_port = cls.php_server.server_port
+        cls.php_thread = threading.Thread(
+            target=cls.php_server.serve_forever, daemon=True
+        )
+        cls.php_thread.start()
+
+        cls.node_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugNodeHandler)
+        cls.node_port = cls.node_server.server_port
+        cls.node_thread = threading.Thread(
+            target=cls.node_server.serve_forever, daemon=True
+        )
+        cls.node_thread.start()
+
+        cls.generic_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugGenericHandler)
+        cls.generic_port = cls.generic_server.server_port
+        cls.generic_thread = threading.Thread(
+            target=cls.generic_server.serve_forever, daemon=True
+        )
+        cls.generic_thread.start()
+
+        cls.not_found_server = http.server.HTTPServer(("127.0.0.1", 0), _Debug404Handler)
+        cls.not_found_port = cls.not_found_server.server_port
+        cls.not_found_thread = threading.Thread(
+            target=cls.not_found_server.serve_forever, daemon=True
+        )
+        cls.not_found_thread.start()
+
+        cls.inaccessible_server = http.server.HTTPServer(("127.0.0.1", 0), _DebugInaccessibleHandler)
+        cls.inaccessible_port = cls.inaccessible_server.server_port
+        cls.inaccessible_thread = threading.Thread(
+            target=cls.inaccessible_server.serve_forever, daemon=True
+        )
+        cls.inaccessible_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        for srv in (
+            cls.werkzeug_server, cls.django_server, cls.spring_server,
+            cls.php_server, cls.node_server, cls.generic_server,
+            cls.not_found_server, cls.inaccessible_server
+        ):
+            srv.shutdown()
+            srv.server_close()
+
+    def test_werkzeug_debugger_detected(self):
+        """Test detection of Werkzeug/Flask Debugger."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.werkzeug_port}",
+                {"protocol": "http", "port": self.werkzeug_port, "url": f"http://127.0.0.1:{self.werkzeug_port}/","app_config": self.test_config}
+            )
+        werkzeug_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        # Should find at least /console and /debugger/
+        self.assertGreaterEqual(len(werkzeug_findings), 1)
+        for f in werkzeug_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "werkzeug_debugger")
+            self.assertEqual(f.severity, "HIGH")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("indicators_found", f.evidence)
+            self.assertIn("title_snippet", f.evidence)
+
+    def test_django_debug_detected(self):
+        """Test detection of Django Debug Pages."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.django_port}",
+                {"protocol": "http", "port": self.django_port, "url": f"http://127.0.0.1:{self.django_port}/","app_config": self.test_config}
+            )
+        django_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(django_findings), 1)
+        for f in django_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "django_debug")
+            self.assertEqual(f.severity, "HIGH")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("indicators_found", f.evidence)
+            self.assertIn("title_snippet", f.evidence)
+
+    def test_spring_actuator_detected(self):
+        """Test detection of Spring Boot Actuator endpoints."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.spring_port}",
+                {"protocol": "http", "port": self.spring_port, "url": f"http://127.0.0.1:{self.spring_port}/","app_config": self.test_config}
+            )
+        actuator_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(actuator_findings), 1)
+        for f in actuator_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "spring_actuator")
+            self.assertEqual(f.severity, "HIGH")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("indicators_found", f.evidence)
+            # JSON response should have json_keys
+            if f.evidence.get("content_type", "").startswith("application/json"):
+                self.assertIn("json_keys", f.evidence)
+
+    def test_php_debug_detected(self):
+        """Test detection of PHP info/debug page."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.php_port}",
+                {"protocol": "http", "port": self.php_port, "url": f"http://127.0.0.1:{self.php_port}/","app_config": self.test_config}
+            )
+        php_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(php_findings), 1)
+        for f in php_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "php_debug")
+            self.assertEqual(f.severity, "MEDIUM")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("indicators_found", f.evidence)
+            self.assertIn("title_snippet", f.evidence)
+
+    def test_node_debug_detected(self):
+        """Test detection of Node.js debug interfaces."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.node_port}",
+                {"protocol": "http", "port": self.node_port, "url": f"http://127.0.0.1:{self.node_port}/","app_config": self.test_config}
+            )
+        node_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(node_findings), 1)
+        for f in node_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "node_debug")
+            self.assertEqual(f.severity, "MEDIUM")
+            self.assertEqual(f.confidence, "HIGH")
+            self.assertIn("indicators_found", f.evidence)
+    def test_generic_debug_keywords_do_not_trigger_finding(self):
+        class _OrdinaryDiagnosticHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/diagnostics":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'{"status":"ok",'
+                        b'"message":"debug configuration and exception handling documentation"}'
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+        server = http.server.HTTPServer(
+            ("127.0.0.1", 0),
+            _OrdinaryDiagnosticHandler,
+        )
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with scoped_request_policy(allow_local_lab=True):
+                findings = check_debug_interfaces(
+                    f"127.0.0.1:{port}",
+                    {
+                        "protocol": "http",
+                        "port": port,
+                        "url": f"http://127.0.0.1:{port}/",
+                        "app_config": self.test_config,
+                    },
+                )
+
+            self.assertEqual(findings, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+    def test_generic_debug_detected(self):
+        """Test detection of generic debug/diagnostic endpoints."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.generic_port}",
+                {"protocol": "http", "port": self.generic_port, "url": f"http://127.0.0.1:{self.generic_port}/","app_config": self.test_config}
+            )
+        generic_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(generic_findings), 1)
+        for f in generic_findings:
+            self.assertEqual(f.evidence.get("debug_interface_type"), "generic_debug")
+            self.assertEqual(f.severity, "MEDIUM")
+            self.assertEqual(f.confidence, "MEDIUM")
+            self.assertIn("indicators_found", f.evidence)
+
+    def test_404_responses_no_findings(self):
+        """Test that 404 responses for debug paths generate no findings."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.not_found_port}",
+                {"protocol": "http", "port": self.not_found_port, "url": f"http://127.0.0.1:{self.not_found_port}/","app_config": self.test_config}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_inaccessible_endpoints_no_findings(self):
+        """Test that inaccessible endpoints (403) generate no findings."""
+        with scoped_request_policy(allow_local_lab=True):
+            findings = check_debug_interfaces(
+                f"127.0.0.1:{self.inaccessible_port}",
+                {"protocol": "http", "port": self.inaccessible_port, "url": f"http://127.0.0.1:{self.inaccessible_port}/","app_config": self.test_config}
+            )
+        self.assertEqual(len(findings), 0)
+
+    def test_scanner_includes_debug_interfaces(self):
+        """Test that MisconfigurationScanner runs debug interfaces check."""
+        raw_assets = {
+            "assets": [
+                {
+                    "domain": "127.0.0.1",
+                    "web": {
+                        "available": True,
+                        "protocol": "http",
+                        "port": self.werkzeug_port,
+                        "url": f"http://127.0.0.1:{self.werkzeug_port}/",
+                    },
+                },
+            ]
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            asset_path = os.path.join(tmpdir, "asset_list.json")
+            with open(asset_path, "w", encoding="utf-8") as f:
+                json.dump(raw_assets, f)
+
+            scanner_config = AppConfig(
+                target_domain="127.0.0.1",
+                allow_local_lab=True,
+            )
+            scanner = MisconfigurationScanner(asset_path, config=scanner_config)
+            scanner.checks = [check_debug_interfaces]
+            findings = scanner.run_scan()
+
+        # Should find debug interface findings
+        debug_findings = [f for f in findings if f.type == "DEBUG_INTERFACE_EXPOSURE"]
+        self.assertGreaterEqual(len(debug_findings), 1)
+        self.assertTrue(all(f.asset == "127.0.0.1" for f in debug_findings))
+        for f in debug_findings:
+            self.assertIn(f.evidence.get("debug_interface_type"),
+                         ["werkzeug_debugger", "django_debug", "spring_actuator", "php_debug", "node_debug", "generic_debug"])
 
 
 if __name__ == "__main__":

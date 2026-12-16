@@ -1,5 +1,6 @@
 import re
 import time
+from html.parser import HTMLParser
 from typing import Dict, List, Set, Any, Optional
 from backend.config import AppConfig
 from backend.discovery.models import Asset
@@ -21,22 +22,49 @@ HEADER_SIGNATURES = [
 ]
 
 HTML_SIGNATURES = [
-    (r'(?i)<meta[^>]+name=["\']generator["\'][^>]+content=["\'][^"\'>]*WordPress', "WordPress (meta generator)"),
     (r'(?i)<div[^>]+id=["\']___gatsby', "Gatsby (HTML id)"),
     (r'(?i)<div[^>]+id=["\']__next', "Next.js (HTML id)"),
     (r'(?i)data-reactroot', "React (HTML attribute)"),
     (r'(?i)data-v-[a-z0-9]+', "Vue.js (scoped attribute)"),
 ]
 
+class _WordPressMetaParser(HTMLParser):
+    """Detect WordPress generator metadata without backtracking regex."""
+
+    def __init__(self):
+        super().__init__()
+        self.detected = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "meta":
+            return
+
+        attributes = {
+            key.lower(): value or ""
+            for key, value in attrs
+            if key
+        }
+
+        if (
+            attributes.get("name", "").lower() == "generator"
+            and "wordpress" in attributes.get("content", "").lower()
+        ):
+            self.detected = True
+
+
+def _has_wordpress_generator(html_body: str) -> bool:
+    parser = _WordPressMetaParser()
+    parser.feed(html_body)
+    return parser.detected
 def analyze_web_response(headers: Dict[str, str], html_body: str) -> List[str]:
     """
     Offline analysis of HTTP headers and HTML body to detect web technologies.
     Returns a list of structured indicator strings.
     """
     detected: Set[str] = set()
-    
+
     # Normalize headers for case-insensitive lookup, but keep original values for regex
-    # Some responses might have multiple headers with same name (like Set-Cookie), 
+    # Some responses might have multiple headers with same name (like Set-Cookie),
     # but dict usually overwrites. We handle what we have.
     norm_headers = {k.lower(): v for k, v in headers.items()}
     
@@ -48,6 +76,9 @@ def analyze_web_response(headers: Dict[str, str], html_body: str) -> List[str]:
             
     # Check HTML
     if html_body:
+        if _has_wordpress_generator(html_body):
+            detected.add("WordPress (meta generator)")
+
         for pattern, tech in HTML_SIGNATURES:
             if re.search(pattern, html_body):
                 detected.add(tech)

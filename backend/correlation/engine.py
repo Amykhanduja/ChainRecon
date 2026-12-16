@@ -6,6 +6,7 @@ patterns from Stage 2 findings. Pure Python with zero external dependencies.
 """
 
 import hashlib
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,7 +57,7 @@ class CorrelationRule:
     recommendation_template: str
     required_finding_types: Tuple[str, ...]
     min_finding_count: int
-    asset_grouping: str  # "per_asset" or "cross_asset"
+    asset_grouping: str  # "per_asset" only; cross-asset correlation is not supported
     evidence_keys: Tuple[str, ...]
 
 
@@ -182,9 +183,8 @@ def load_correlation_rules(rules_path: str) -> List[CorrelationRule]:
                 title_template.format(asset="test")
                 description_template.format(asset="test")
                 recommendation_template.format(asset="test")
-            except KeyError as e:
+            except (KeyError, IndexError, ValueError) as e:
                 raise ValueError(f"Rule {rule_id}: template formatting error - {e}")
-
             required_finding_types = rule_data["required_finding_types"]
             if not isinstance(required_finding_types, list) or len(required_finding_types) == 0:
                 raise ValueError(f"Rule {rule_id}: required_finding_types must be a non-empty list")
@@ -250,6 +250,11 @@ def check_rule_match(
     Check if a rule matches the given findings for a single asset.
     Returns a Correlation if matched, None otherwise.
     """
+    # Reject findings belonging to multiple assets.
+    if len({finding.asset for finding in asset_findings}) > 1:
+        logger.warning("Correlation rule rejected: findings contain multiple assets.")
+        return None
+
     # Filter findings by required types
     matching_findings = [
         f for f in asset_findings
@@ -271,7 +276,7 @@ def check_rule_match(
             if key in f.evidence:
                 if key not in evidence:
                     evidence[key] = []
-                evidence[key].append(f.evidence[key])
+                evidence[key].append(deepcopy(f.evidence[key]))
 
     # Simplify single-item lists
     for key, value in evidence.items():
@@ -286,7 +291,7 @@ def check_rule_match(
             "finding_id": f.finding_id,
             "type": f.type,
             "url": f.url,
-            "evidence": f.evidence,
+            "evidence": deepcopy(f.evidence),
         }
         for f in sorted_matching_findings
     )
@@ -366,8 +371,8 @@ def correlation_to_dict(correlation: Correlation) -> Dict[str, Any]:
         "confidence": correlation.confidence,
         "title": correlation.title,
         "description": correlation.description,
-        "evidence": correlation.evidence,
+        "evidence": deepcopy(correlation.evidence),
         "recommendation": correlation.recommendation,
         "detected_at": correlation.detected_at,
-        "finding_evidence": list(correlation.finding_evidence),
+        "finding_evidence": deepcopy(list(correlation.finding_evidence)),
     }

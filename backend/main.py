@@ -92,7 +92,11 @@ Examples:
         type=str,
         help="Output path for findings.json (default: data/findings/findings.json)"
     )
-
+    parser.add_argument(
+        "--correlations-output",
+        type=str,
+        help="Output path for correlations.json (default: data/correlations/correlations.json)"
+    )
     # Tool paths
     parser.add_argument(
         "--subfinder-path",
@@ -151,6 +155,8 @@ def build_config(args: argparse.Namespace) -> AppConfig:
             config.assets_output = args.assets_output
         if args.findings_output:
             config.findings_output = args.findings_output
+        if args.correlations_output:
+            config.correlations_output = args.correlations_output
 
     return config
 
@@ -179,8 +185,9 @@ def main():
         discovery_engine = AssetDiscovery(config.target_domain, config=config)
         discovered_assets = discovery_engine.run_discovery()
 
-        save_assets(discovered_assets, output_file)
-
+        if not save_assets(discovered_assets, output_file):
+            logger.error("Stage 1 - Asset output save failed.")
+            sys.exit(1)
         logger.info("Stage 1 - Asset Discovery Complete.")
 
         # 2. Misconfiguration Scanner Stage
@@ -193,12 +200,19 @@ def main():
 
         scanner = MisconfigurationScanner(output_file, config=config)
         findings = scanner.run_scan()
-        save_findings(findings, len(discovered_assets), findings_output_file)
+        if not save_findings(findings, len(discovered_assets), findings_output_file):
+            logger.error("Stage 2 - Findings output save failed.")
+            sys.exit(1)
 
         logger.info("Stage 2 - Misconfiguration Scanner Complete.")
 
         # 3. Finding Correlation Stage
-        correlations_output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data', 'correlations', 'correlations.json'))
+        correlations_output_file = config.correlations_output
+        if not os.path.isabs(correlations_output_file):
+            correlations_output_file = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), '..', correlations_output_file)
+            )
+
         os.makedirs(os.path.dirname(correlations_output_file), exist_ok=True)
 
         from backend.correlation.engine import correlate_findings, load_correlation_rules

@@ -75,12 +75,7 @@ def save_correlations(
             "finding_count": finding_count,
             "correlation_count": len(serialized_correlations),
         }
-        if (
-            asset_count is not None
-            and isinstance(asset_count, int)
-            and not isinstance(asset_count, bool)
-            and asset_count >= 0
-        ):
+        if asset_count is not None:
             metadata["asset_count"] = asset_count
 
         data = {
