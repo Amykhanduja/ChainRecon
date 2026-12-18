@@ -9,7 +9,7 @@ description = "A modular, multi-stage reconnaissance and vulnerability discovery
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "cryptography>=41.0.7",
+    "cryptography>=46.0.7",
 ]
 
 [project.scripts]
