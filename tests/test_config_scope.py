@@ -449,7 +449,7 @@ class TestConfigAndScopeManagement(unittest.TestCase):
                     AppConfig.from_dict({"authorized_ips": bad_ips})
 
         # Invalid boolean fields (integers and strings must be rejected)
-        for bool_field in ("allow_local_lab", "follow_redirects", "allow_custom_user_agent"):
+        for bool_field in ("allow_local_lab", "follow_redirects", "allow_custom_user_agent","enable_crtsh","enable_wayback"):
             for bad_bool in (1, 0, "true", "false", [], None):
                 with self.subTest(field=bool_field, bad_bool=bad_bool):
                     with self.assertRaises(ValueError):
@@ -571,6 +571,8 @@ class TestConfigAndScopeManagement(unittest.TestCase):
 
     def test_json_file_loading_with_tempdir_valid_and_invalid_types(self):
         with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertTrue(AppConfig().enable_crtsh)
+            self.assertTrue(AppConfig().enable_wayback)
             # Valid full config round-trip
             valid_path = os.path.join(tmpdir, "valid_config.json")
             valid_payload = {
@@ -597,6 +599,8 @@ class TestConfigAndScopeManagement(unittest.TestCase):
                 "report_output": "out/report.json",
                 "html_report_output": "out/report.html",
                 "log_level": "debug",
+                "enable_crtsh": False,
+                "enable_wayback": True,
             }
             with open(valid_path, "w", encoding="utf-8") as f:
                 json.dump(valid_payload, f)

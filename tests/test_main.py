@@ -16,6 +16,8 @@ class TestMainConfig(unittest.TestCase):
             "authorized_domains": ["example.com"],
             "authorized_ips": [],
             "local_lab": False,
+            "disable_crtsh": False,
+            "disable_wayback": False,
             "local_lab_networks": [],
             "log_level": "INFO",
             "subfinder_path": None,
@@ -64,6 +66,23 @@ class TestMainConfig(unittest.TestCase):
         self.assertEqual(config.report_output, "custom/output.json")
         self.assertEqual(config.html_report_output, "custom/output.html")
 
+    def test_osint_sources_enabled_by_default(self):
+        config = build_config(self.make_args())
+
+        self.assertTrue(config.enable_crtsh)
+        self.assertTrue(config.enable_wayback)
+
+    def test_cli_can_disable_crtsh_only(self):
+        config = build_config(self.make_args(disable_crtsh=True))
+
+        self.assertFalse(config.enable_crtsh)
+        self.assertTrue(config.enable_wayback)
+
+    def test_cli_can_disable_wayback_only(self):
+        config = build_config(self.make_args(disable_wayback=True))
+
+        self.assertTrue(config.enable_crtsh)
+        self.assertFalse(config.enable_wayback)
     def test_config_file_report_paths_take_precedence(self):
         source_config = AppConfig(
             target_domain="example.com",
@@ -95,6 +114,14 @@ class TestMainConfig(unittest.TestCase):
             "config/report.html",
         )
 
+    def test_cli_can_disable_both_osint_sources(self):
+        config = build_config(self.make_args(
+            disable_crtsh=True,
+            disable_wayback=True,
+        ))
+
+        self.assertFalse(config.enable_crtsh)
+        self.assertFalse(config.enable_wayback)
 
 if __name__ == "__main__":
     unittest.main()

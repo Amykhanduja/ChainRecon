@@ -40,14 +40,26 @@ class AssetDiscovery:
     def run_discovery(self) -> List[Asset]:
         logger.info(f"Starting multi-source asset discovery for root domain: {self.root_domain}")
 
-        # 1. Gather from all sources
+        # 1. Gather from enabled sources
         raw_sources: Dict[str, List[str]] = {
             "base_domain": [self.root_domain],
             "subfinder": run_subfinder(self.root_domain, config=self.config),
-            "crt.sh": query_crtsh(self.root_domain, config=self.config),
-            "wayback": query_wayback(self.root_domain, config=self.config)
         }
 
+        # Preserve existing behavior when AssetDiscovery is used without an AppConfig.
+        if self.config is None or self.config.enable_crtsh:
+            raw_sources["crt.sh"] = query_crtsh(
+                self.root_domain, config=self.config
+            )
+        else:
+            logger.info("Skipping crt.sh discovery (disabled in configuration).")
+
+        if self.config is None or self.config.enable_wayback:
+            raw_sources["wayback"] = query_wayback(
+                self.root_domain, config=self.config
+            )
+        else:
+            logger.info("Skipping Wayback discovery (disabled in configuration).")
         # 2. Normalize, Validate, and Merge
         merged_hosts: Dict[str, Set[str]] = {}
 

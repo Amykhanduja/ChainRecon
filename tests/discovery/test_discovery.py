@@ -78,6 +78,25 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(parsed_json["assets"][0]["domain"], "test.com")
         self.assertIn("subfinder", parsed_json["assets"][0]["discovery_sources"])
 
+    def test_disabled_osint_sources_are_not_recorded(self):
+        config = AppConfig(
+            target_domain="localhost",
+            allow_local_lab=True,
+            local_lab_allowed_hosts=("localhost", "127.0.0.1"),
+            enable_crtsh=False,
+            enable_wayback=False,
+        )
+
+        engine = AssetDiscovery("localhost", config=config)
+        assets = engine.run_discovery()
+
+        localhost_asset = next(
+            asset for asset in assets if asset.domain == "localhost"
+        )
+
+        self.assertNotIn("crt.sh", localhost_asset.discovery_sources)
+        self.assertNotIn("wayback", localhost_asset.discovery_sources)
+        self.assertIn("base_domain", localhost_asset.discovery_sources)
 
 if __name__ == "__main__":
     unittest.main()

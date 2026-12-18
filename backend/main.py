@@ -79,7 +79,18 @@ Examples:
         default=[],
         help="Additional CIDR networks to allow in local-lab mode (default: loopback only)"
     )
+    # OSINT discovery sources
+    parser.add_argument(
+        "--disable-crtsh",
+        action="store_true",
+        help="Disable crt.sh certificate transparency discovery"
+    )
 
+    parser.add_argument(
+        "--disable-wayback",
+        action="store_true",
+        help="Disable Wayback Machine discovery"
+    )
     # Configuration file
     parser.add_argument(
         "--config", "-c",
@@ -155,6 +166,8 @@ def build_config(args: argparse.Namespace) -> AppConfig:
             authorized_domains=tuple(args.authorized_domains),
             authorized_ips=tuple(args.authorized_ips),
             allow_local_lab=args.local_lab,
+            enable_crtsh=not args.disable_crtsh,
+            enable_wayback=not args.disable_wayback,
             local_lab_allowed_networks=tuple(local_lab_networks),
             log_level=args.log_level,
         )

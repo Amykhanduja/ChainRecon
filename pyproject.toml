@@ -21,3 +21,5 @@ include = ["backend*"]
 
 [tool.setuptools.package-data]
 "backend.rules" = ["correlation_rules.json"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

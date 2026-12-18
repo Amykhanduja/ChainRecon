@@ -204,6 +204,8 @@ _APP_CONFIG_FIELDS = frozenset({
     "report_output",
     "html_report_output",
     "log_level",
+    "enable_crtsh",
+    "enable_wayback",
 })
 _NULLABLE_CONFIG_FIELDS = frozenset({"target_domain", "subfinder_path", "nmap_path"})
 
@@ -517,7 +519,8 @@ class AppConfig:
     nmap_path: Optional[str] = None
     external_source_timeout: int = EXTERNAL_SOURCE_TIMEOUT
     external_source_max_bytes: int = EXTERNAL_SOURCE_MAX_RESPONSE_BYTES
-
+    enable_crtsh: bool = True
+    enable_wayback: bool = True
     # Output Paths
     assets_output: str = DEFAULT_ASSETS_OUTPUT
     findings_output: str = DEFAULT_FINDINGS_OUTPUT
@@ -591,7 +594,10 @@ class AppConfig:
                 raise ValueError(
                     f"allow_custom_user_agent must be a boolean, got {type(self.allow_custom_user_agent).__name__}."
                 )
-
+            if not isinstance(self.enable_crtsh, bool):
+                raise ValueError("enable_crtsh must be a boolean.")
+            if not isinstance(self.enable_wayback, bool):
+                raise ValueError("enable_wayback must be a boolean.")
             # Enforce collection types strictly before element validation
             raw_domains = _ensure_string_tuple(self.authorized_domains, "authorized_domains")
             raw_ips = _ensure_string_tuple(self.authorized_ips, "authorized_ips")
@@ -961,6 +967,8 @@ class AppConfig:
             "report_output": self.report_output,
             "html_report_output": self.html_report_output,
             "log_level": self.log_level,
+            "enable_crtsh": self.enable_crtsh,
+            "enable_wayback": self.enable_wayback,
         }
 
     @classmethod
@@ -996,6 +1004,8 @@ class AppConfig:
             "report_output": str,
             "html_report_output": str,
             "log_level": str,
+            "enable_crtsh": bool,
+            "enable_wayback": bool,
         }
 
         unknown_keys = [k for k in data.keys() if k not in field_mapping]
