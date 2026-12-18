@@ -64,11 +64,141 @@ source .venv/bin/activate
 python -m pip install .
 ```
 
+### Option 3: Use Docker (prebuilt image)
+
+Docker allows you to run ChainRecon without installing Python or its dependencies on the host.
+
+Requirements:
+
+- Docker Engine
+- Docker CLI
+
+Pull the published image:
+
+```bash
+docker pull ghcr.io/amykhanduja/chainrecon:latest
+```
+
+Verify the image:
+
+```bash
+docker run --rm ghcr.io/amykhanduja/chainrecon:latest --version
+docker run --rm ghcr.io/amykhanduja/chainrecon:latest --help
+```
+
+#### Persistent output storage
+
+Create a Docker volume to preserve scan results between container runs:
+
+```bash
+docker volume create chainrecon-data
+```
+
+Run ChainRecon with the persistent volume:
+
+```bash
+docker run --rm \
+  -v chainrecon-data:/app/data \
+  ghcr.io/amykhanduja/chainrecon:latest \
+  --target example.com \
+  --authorized-domains example.com
+```
+
+Replace `example.com` with a target for which you have explicit authorization.
+
+The generated files remain in the `chainrecon-data` volume after the container exits.
+
+#### Using a configuration file
+
+Mount a host configuration file into the container as read-only:
+
+```bash
+docker run --rm \
+  -v chainrecon-data:/app/data \
+  -v "$PWD/config.json:/app/config.json:ro" \
+  ghcr.io/amykhanduja/chainrecon:latest \
+  --config /app/config.json
+```
+
+Ensure the configuration file contains the required explicit authorization settings.
+
+#### Docker security
+
+The published image runs as a non-root user.
+
+For additional runtime restrictions, use:
+
+```bash
+docker run --rm \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -v chainrecon-data:/app/data \
+  ghcr.io/amykhanduja/chainrecon:latest \
+  --help
+```
+
+Only `/app/data` is mounted as persistent writable storage. The container does not require privileged mode or host networking for ordinary operation.
+
+#### Docker networking and local labs
+
+Docker containers use their own network namespace. Inside a container, `localhost` refers to the container itself, not the Docker host or another virtual machine.
+
+For local laboratory targets:
+
+- Ensure the target service is reachable from the container's network.
+- Configure Docker networking explicitly when accessing services running on the host or another VM.
+- Use the appropriate reachable target address instead of assuming `localhost` will work.
+- Configure ChainRecon's authorized domains, authorized IPs and local-lab networks to match the intended target.
+- Do not disable scope enforcement or TLS verification to solve connectivity problems.
+
+Docker network reachability does not automatically grant ChainRecon authorization to scan a target.
+
+### Option 4: Build using Docker Compose
+
+To build the image from the cloned repository:
+
+```bash
+git clone https://github.com/Amykhanduja/ChainRecon.git
+cd ChainRecon
+```
+
+Build:
+
+```bash
+docker compose build
+```
+
+Verify:
+
+```bash
+docker compose run --rm chainrecon --help
+```
+
+Run an authorized assessment:
+
+```bash
+docker compose run --rm chainrecon \
+  --target example.com \
+  --authorized-domains example.com
+```
+
+The Compose configuration mounts the local `./data` directory to `/app/data`, so generated results remain available on the host.
+
 ### Verify installation
+
+For Python or pipx installations:
 
 ```bash
 chainrecon --version
 chainrecon --help
+```
+
+For Docker installations:
+
+```bash
+docker run --rm ghcr.io/amykhanduja/chainrecon:latest --version
 ```
 
 ## Usage
@@ -111,6 +241,8 @@ ChainRecon uses explicit scope configuration to restrict target access. Targets 
 - Specify authorized IP addresses or CIDR ranges using `--authorized-ips`.
 - Use `--local-lab` for permitted local laboratory targets.
 - Do not assume that discovering a hostname grants permission to scan it.
+
+Docker does not bypass ChainRecon's authorization and scope enforcement. Container networking and local-lab configuration must also permit access to the intended target.
 
 ## Output
 
