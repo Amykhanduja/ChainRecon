@@ -7,7 +7,7 @@ patterns from Stage 2 findings. Pure Python with zero external dependencies.
 
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -59,7 +59,7 @@ class CorrelationRule:
     min_finding_count: int
     asset_grouping: str  # "per_asset" only; cross-asset correlation is not supported
     evidence_keys: Tuple[str, ...]
-
+    required_evidence: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
 
 # Built-in correlation rules
 BUILTIN_RULES: Tuple[CorrelationRule, ...] = (
@@ -209,7 +209,44 @@ def load_correlation_rules(rules_path: str) -> List[CorrelationRule]:
             for ek in evidence_keys:
                 if not isinstance(ek, str) or not ek.strip():
                     raise ValueError(f"Rule {rule_id}: evidence_keys must be non-empty strings")
+            required_evidence_data = rule_data.get("required_evidence", {})
 
+            if not isinstance(required_evidence_data, dict):
+                raise ValueError(
+                    f"Rule {rule_id}: required_evidence must be an object"
+                )
+
+            required_evidence = {}
+
+            for finding_type, required_keys in required_evidence_data.items():
+                if finding_type not in required_finding_types:
+                    raise ValueError(
+                        f"Rule {rule_id}: required_evidence contains "
+                        f"unrequired finding type '{finding_type}'"
+                    )
+
+                if not isinstance(required_keys, list) or not required_keys:
+                    raise ValueError(
+                        f"Rule {rule_id}: required evidence for "
+                        f"'{finding_type}' must be a non-empty list"
+                    )
+
+                if any(
+                    not isinstance(key, str) or not key.strip()
+                    for key in required_keys
+                ):
+                    raise ValueError(
+                        f"Rule {rule_id}: required evidence keys must "
+                        "be non-empty strings"
+                    )
+
+                if len(required_keys) != len(set(required_keys)):
+                    raise ValueError(
+                        f"Rule {rule_id}: duplicate required evidence "
+                        f"keys for '{finding_type}'"
+                    )
+
+                required_evidence[finding_type] = tuple(required_keys)
             rule = CorrelationRule(
                 rule_id=rule_id,
                 name=name,
@@ -223,6 +260,7 @@ def load_correlation_rules(rules_path: str) -> List[CorrelationRule]:
                 min_finding_count=min_finding_count,
                 asset_grouping=asset_grouping,
                 evidence_keys=tuple(evidence_keys),
+                required_evidence=required_evidence,
             )
             rules.append(rule)
 
@@ -268,7 +306,22 @@ def check_rule_match(
     found_types = {f.type for f in matching_findings}
     if not set(rule.required_finding_types).issubset(found_types):
         return None
+    # Validate required evidence independently for each finding type.
+    for finding in matching_findings:
+        required_keys = rule.required_evidence.get(finding.type, ())
 
+        for key in required_keys:
+            value = finding.evidence.get(key)
+
+            if value is None or value == "" or value == [] or value == {}:
+                logger.debug(
+                    "Correlation rule %s rejected: finding %s "
+                    "is missing required evidence key %s",
+                    rule.rule_id,
+                    finding.finding_id,
+                    key,
+                )
+                return None
     # Build evidence from matching findings
     evidence = {}
     for f in matching_findings:

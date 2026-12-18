@@ -3,8 +3,24 @@ from backend.scanner.models import Finding
 from backend.utils.http import safe_request
 from datetime import datetime, timezone
 
-PATHS = ["/", "/config/", "/docs/", "/uploads/", "/static/"]
-
+PATHS = [
+    "/",
+    "/config/",
+    "/docs/",
+    "/uploads/",
+    "/static/",
+    "/backup/",
+    "/backups/",
+    "/files/",
+    "/downloads/",
+    "/media/",
+    "/images/",
+    "/public/",
+    "/data/",
+    "/logs/",
+    "/tmp/",
+    "/archive/",
+]
 def check_directory_listing(asset_domain: str, web_info: dict) -> List[Finding]:
     findings = []
     protocol = web_info.get("protocol", "http")

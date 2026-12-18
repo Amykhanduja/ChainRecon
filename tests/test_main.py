@@ -5,7 +5,6 @@ import unittest
 from argparse import Namespace
 
 from backend.config import AppConfig
-from backend.main import build_config
 from backend.main import build_config, resolve_output_path
 
 class TestMainConfig(unittest.TestCase):

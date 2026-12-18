@@ -136,16 +136,10 @@ class TestDefaultPages(unittest.TestCase):
 
         class TinyBodyHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path in ['/admin/', '/phpmyadmin/', '/setup/', '/test/', '/login/', '/wp-admin/', '/server-status', '/robots.txt', '/.htaccess', '/index.html', '/index.htm', '/default.aspx']:
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/html')
                     self.end_headers()
                     self.wfile.write(b'x')  # 1 byte
-                else:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html')
-                    self.end_headers()
-                    self.wfile.write(b'<html><body><h1>OK</h1></body></html>')
 
         tiny_server = HTTPServer(("127.0.0.1", 0), TinyBodyHandler)
         tiny_port = tiny_server.server_port

@@ -21,7 +21,11 @@
         "status_code",
         "content_type",
         "response_indicator"
-      ]
+      ],
+     "required_evidence": {
+       "EXPOSED_ENV": ["path", "status_code"],
+       "EXPOSED_GIT": ["path", "status_code", "response_indicator"]
+     }
     },
     {
       "rule_id": "CICD_AND_ENV_EXPOSURE",
@@ -43,7 +47,11 @@
         "content_signature",
         "status_code",
         "content_type"
-      ]
+      ],
+      "required_evidence": {
+        "CICD_EXPOSURE": ["path", "content_signature"],
+        "EXPOSED_ENV": ["path", "status_code"]
+      }
     },
     {
       "rule_id": "BACKUP_DATABASE_AND_ENV_EXPOSURE",
@@ -65,7 +73,11 @@
         "content_signature",
         "status_code",
         "content_type"
-      ]
+      ],
+      "required_evidence": {
+        "BACKUP_DATABASE_EXPOSURE": ["path", "content_signature"],
+        "EXPOSED_ENV": ["path", "status_code"]
+}
     }
   ]
 }

@@ -321,6 +321,41 @@ class TestScanner(unittest.TestCase):
             )
         self.assertEqual(len(clean_findings), 0)
 
+    def test_sensitive_env_assignment_detection(self):
+        from backend.scanner.checks.exposed_env import (
+            _has_sensitive_env_assignment,
+        )
+
+        positive_cases = (
+            "API_KEY=example\n",
+            "AWS_ACCESS_KEY_ID=example\n",
+            "AWS_SECRET_ACCESS_KEY=example\n",
+            "DB_HOST=localhost\n",
+            "APP_ENV=production\n",
+            "SECRET_KEY=example\n",
+            "export API_KEY=example\n",
+            "PASSWORD=example\n",
+            "DB_PASSWORD=example\n",
+            "TOKEN=example\n",
+            "ACCESS_TOKEN=example\n",
+            "PRIVATE_KEY=example\n",
+        )
+
+        negative_cases = (
+            "This documentation mentions API_KEY but has no assignment.\n",
+            "AWS credentials should be stored securely.\n",
+            "# API_KEY=commented_out\n",
+            "<html><body>API_KEY=not-an-env-file</body></html>",
+        )
+
+        for content in positive_cases:
+            with self.subTest(content=content):
+                self.assertTrue(_has_sensitive_env_assignment(content))
+
+        for content in negative_cases:
+            with self.subTest(content=content):
+                self.assertFalse(_has_sensitive_env_assignment(content))
+
     def test_verbose_error_detected(self):
         with scoped_request_policy(allow_local_lab=True):
             findings = check_verbose_error(
@@ -3591,6 +3626,21 @@ class TestDebugInterfaces(unittest.TestCase):
             self.assertIn("indicators_found", f.evidence)
             self.assertIn("title_snippet", f.evidence)
 
+    def test_werkzeug_detector_rejects_generic_html(self):
+        from backend.scanner.checks.debug_interfaces import _is_werkzeug_debug
+
+        negative_cases = (
+            "<html><body>phpinfo configuration pin</body></html>",
+            "<html><body>Open the console for details</body></html>",
+            "<html><body>Flask application information</body></html>",
+            "<html><body>Traceback information</body></html>",
+        )
+
+        for content in negative_cases:
+            with self.subTest(content=content):
+                self.assertFalse(
+                    _is_werkzeug_debug(content, "text/html")
+                )
     def test_django_debug_detected(self):
         """Test detection of Django Debug Pages."""
         with scoped_request_policy(allow_local_lab=True):

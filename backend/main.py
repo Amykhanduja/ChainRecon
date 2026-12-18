@@ -193,15 +193,11 @@ def main():
         correlations_output_file = resolve_output_path(config.correlations_output)
         report_output_file = resolve_output_path(config.report_output)
         html_report_output_file = resolve_output_path(config.html_report_output)
+
         logger.info(f"Target domain: {config.target_domain}")
         logger.info(f"Authorized domains: {config.authorized_domains}")
         logger.info(f"Authorized IPs: {config.authorized_ips}")
         logger.info(f"Local lab mode: {config.allow_local_lab}")
-
-        # 1. Asset Discovery Stage
-        output_file = config.assets_output
-        if not os.path.isabs(output_file):
-            output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', output_file))
 
         discovery_engine = AssetDiscovery(config.target_domain, config=config)
         discovered_assets = discovery_engine.run_discovery()
@@ -212,9 +208,6 @@ def main():
         logger.info("Stage 1 - Asset Discovery Complete.")
 
         # 2. Misconfiguration Scanner Stage
-        findings_output_file = config.findings_output
-        if not os.path.isabs(findings_output_file):
-            findings_output_file = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', findings_output_file))
 
         from backend.scanner.scanner import MisconfigurationScanner
         from backend.scanner.output import save_findings
@@ -228,11 +221,6 @@ def main():
         logger.info("Stage 2 - Misconfiguration Scanner Complete.")
 
         # 3. Finding Correlation Stage
-        correlations_output_file = config.correlations_output
-        if not os.path.isabs(correlations_output_file):
-            correlations_output_file = os.path.abspath(
-                os.path.join(os.path.dirname(__file__), '..', correlations_output_file)
-            )
 
         os.makedirs(os.path.dirname(correlations_output_file), exist_ok=True)
 
@@ -260,17 +248,6 @@ def main():
         from backend.reporting.output import save_report, save_html_report
         from backend.reporting.html import render_html_report
 
-        report_output_file = config.report_output
-        if not os.path.isabs(report_output_file):
-            report_output_file = os.path.abspath(
-                os.path.join(os.path.dirname(__file__), '..', report_output_file)
-            )
-
-        html_report_output_file = config.html_report_output
-        if not os.path.isabs(html_report_output_file):
-            html_report_output_file = os.path.abspath(
-                os.path.join(os.path.dirname(__file__), '..', html_report_output_file)
-            )
 
         unified_report = build_report(discovered_assets, findings, correlations)
 

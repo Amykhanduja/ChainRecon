@@ -255,6 +255,101 @@ class TestCorrelationEngine(unittest.TestCase):
 
 class TestCorrelationValidation(unittest.TestCase):
     """Tests for correlation rule validation and error handling."""
+    def _write_rule_config(self, tmpdir, required_evidence_marker=...):
+        rules_path = os.path.join(tmpdir, "test_rules.json")
+        rule = {
+            "rule_id": "TEST_RULE",
+            "name": "Test Rule",
+            "description": "A test rule",
+            "severity": "HIGH",
+            "confidence": "MEDIUM",
+            "title_template": "Test on {asset}",
+            "description_template": "Test description for {asset}",
+            "recommendation_template": "Fix it on {asset}",
+            "required_finding_types": ["EXPOSED_ENV", "EXPOSED_GIT"],
+            "min_finding_count": 2,
+            "asset_grouping": "per_asset",
+            "evidence_keys": ["path"],
+        }
+
+        if required_evidence_marker is not ...:
+            rule["required_evidence"] = required_evidence_marker
+
+        with open(rules_path, "w", encoding="utf-8") as f:
+            json.dump({"rules": [rule]}, f)
+
+        return rules_path
+
+    def test_valid_required_evidence_loaded(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules_path = self._write_rule_config(
+                tmpdir,
+                {
+                    "EXPOSED_ENV": ["path", "content_marker"],
+                    "EXPOSED_GIT": ["path", "response_indicator"],
+                },
+            )
+
+            rules = load_correlation_rules(rules_path)
+
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(
+                rules[0].required_evidence,
+                {
+                    "EXPOSED_ENV": ("path", "content_marker"),
+                    "EXPOSED_GIT": ("path", "response_indicator"),
+                },
+            )
+
+    def test_invalid_required_evidence_rejected(self):
+        invalid_cases = [
+            ("string", "invalid"),
+            ("integer", 123),
+            ("null", None),
+            ("not an object", ["path"]),
+            ("unknown finding type", {"UNKNOWN_TYPE": ["path"]}),
+            ("unrequired finding type", {"DIRECTORY_LISTING": ["path"]}),
+            ("empty key list", {
+                "EXPOSED_ENV": [],
+                "EXPOSED_GIT": ["path"],
+            }),
+            ("non-string key", {
+                "EXPOSED_ENV": ["path", 123],
+                "EXPOSED_GIT": ["path"],
+            }),
+            ("empty key", {
+                "EXPOSED_ENV": ["path", " "],
+                "EXPOSED_GIT": ["path"],
+            }),
+            ("duplicate keys", {
+                "EXPOSED_ENV": ["path", "path"],
+                "EXPOSED_GIT": ["path"],
+            }),
+        ]
+
+        for label, invalid_value in invalid_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    rules_path = self._write_rule_config(
+                        tmpdir, invalid_value
+                    )
+
+                    rules = load_correlation_rules(rules_path)
+
+                    self.assertEqual(len(rules), len(BUILTIN_RULES))
+                    self.assertEqual(
+                        rules[0].rule_id,
+                        "ENV_AND_GIT_EXPOSURE",
+                    )
+
+    def test_required_evidence_optional_for_existing_rules(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules_path = self._write_rule_config(tmpdir)
+
+            rules = load_correlation_rules(rules_path)
+
+            self.assertEqual(len(rules), 1)
+            self.assertEqual(rules[0].required_evidence, {})
 
     def test_duplicate_rule_ids_rejected(self):
         """Duplicate rule_ids should cause fallback to built-in rules."""
@@ -522,6 +617,108 @@ class TestCorrelationValidation(unittest.TestCase):
 
 class TestCorrelationIdStability(unittest.TestCase):
     """Tests for correlation ID determinism across processes."""
+    def _make_finding(self, finding_id, finding_type, evidence):
+        from backend.scanner.models import Finding
+        from datetime import datetime, timezone
+
+        return Finding(
+            finding_id=finding_id,
+            asset="test.example.com",
+            url=f"https://test.example.com/{finding_id}",
+            type=finding_type,
+            severity="HIGH",
+            confidence="HIGH",
+            title="Test finding",
+            description="Test",
+            evidence=evidence,
+            recommendation="Fix",
+            detected_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def _make_evidence_rule(self):
+        from backend.correlation.engine import CorrelationRule
+
+        return CorrelationRule(
+            rule_id="EVIDENCE_TEST",
+            name="Evidence test",
+            description="Test",
+            severity="HIGH",
+            confidence="HIGH",
+            title_template="Test on {asset}",
+            description_template="Test on {asset}",
+            recommendation_template="Fix on {asset}",
+            required_finding_types=("EXPOSED_ENV", "EXPOSED_GIT"),
+            min_finding_count=2,
+            asset_grouping="per_asset",
+            evidence_keys=("path",),
+            required_evidence={
+                "EXPOSED_ENV": ("path", "marker"),
+                "EXPOSED_GIT": ("path", "response_indicator"),
+            },
+        )
+
+    def test_required_evidence_accepts_valid_findings(self):
+        rule = self._make_evidence_rule()
+        findings = [
+            self._make_finding(
+                "F-0001", "EXPOSED_ENV",
+                {"path": "/.env", "marker": False},
+            ),
+            self._make_finding(
+                "F-0002", "EXPOSED_GIT",
+                {"path": "/.git/HEAD", "response_indicator": 0},
+            ),
+        ]
+
+        self.assertIsNotNone(check_rule_match(rule, findings))
+
+    def test_required_evidence_rejects_missing_key(self):
+        rule = self._make_evidence_rule()
+        findings = [
+            self._make_finding(
+                "F-0001", "EXPOSED_ENV",
+                {"path": "/.env"},
+            ),
+            self._make_finding(
+                "F-0002", "EXPOSED_GIT",
+                {"path": "/.git/HEAD", "response_indicator": "ref"},
+            ),
+        ]
+
+        self.assertIsNone(check_rule_match(rule, findings))
+
+    def test_required_evidence_rejects_empty_values(self):
+        rule = self._make_evidence_rule()
+
+        for empty_value in (None, "", [], {}):
+            with self.subTest(empty_value=empty_value):
+                findings = [
+                    self._make_finding(
+                        "F-0001", "EXPOSED_ENV",
+                        {"path": "/.env", "marker": empty_value},
+                    ),
+                    self._make_finding(
+                        "F-0002", "EXPOSED_GIT",
+                        {"path": "/.git/HEAD", "response_indicator": "ref"},
+                    ),
+                ]
+
+                self.assertIsNone(check_rule_match(rule, findings))
+
+    def test_required_evidence_is_checked_per_finding_type(self):
+        rule = self._make_evidence_rule()
+        findings = [
+            self._make_finding(
+                "F-0001", "EXPOSED_ENV",
+                {"path": "/.env", "response_indicator": "wrong-key"},
+            ),
+            self._make_finding(
+                "F-0002", "EXPOSED_GIT",
+                {"path": "/.git/HEAD", "marker": "wrong-key"},
+            ),
+        ]
+
+        self.assertIsNone(check_rule_match(rule, findings))
 
     def test_correlation_id_deterministic_same_process(self):
         """Correlation IDs should be identical for same inputs within same process."""

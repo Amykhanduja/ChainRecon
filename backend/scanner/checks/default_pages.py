@@ -23,6 +23,11 @@ DEFAULT_PATHS = [
     "/index.html",
     "/index.htm",
     "/default.aspx",
+    "/backup/",
+    "/backups/",
+    "/old/",
+    "/archive/",
+    "/phpinfo.php",
 ]
 
 

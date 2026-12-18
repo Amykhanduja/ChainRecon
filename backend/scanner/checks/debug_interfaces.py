@@ -1,3 +1,4 @@
+import re
 from typing import List
 from backend.scanner.models import Finding
 from backend.utils.http import safe_request
@@ -82,11 +83,6 @@ DEBUG_INTERFACE_PATHS = [
 # Keywords and patterns that indicate debug/diagnostic interfaces
 WERKZEUG_DEBUG_INDICATORS = [
     "werkzeug",
-    "debugger",
-    "console",
-    "pin",
-    "traceback",
-    "interactive console",
     "flask",
 ]
 
@@ -144,14 +140,32 @@ GENERIC_DEBUG_INDICATORS = [
 
 
 def _is_werkzeug_debug(content: str, content_type: str) -> bool:
-    """Check if response indicates Werkzeug/Flask Debugger."""
-    if not content:
+    """Require Werkzeug/Flask branding and debugger-specific UI evidence."""
+    if not content or "text/html" not in content_type.lower():
         return False
-    content_lower = content.lower()
-    if "text/html" not in content_type.lower():
-        return False
-    return any(indicator in content_lower for indicator in WERKZEUG_DEBUG_INDICATORS)
 
+    content_lower = content.lower()
+
+    has_framework_brand = any(
+        re.search(rf"\b{re.escape(indicator)}\b", content_lower)
+        for indicator in WERKZEUG_DEBUG_INDICATORS
+    )
+    if not has_framework_brand:
+        return False
+
+    has_debugger_context = bool(
+        re.search(
+            r"<(?:title|h[1-3])\b[^>]*>\s*(?:werkzeug|flask)\s+debugger\b",
+            content_lower,
+        )
+    )
+
+    has_interactive_console = (
+        "interactive console" in content_lower
+        or bool(re.search(r'\bid\s*=\s*["\']console["\']', content_lower))
+    )
+
+    return has_debugger_context and has_interactive_console
 
 def _is_django_debug(content: str, content_type: str) -> bool:
     """Check if response indicates Django Debug Page."""
