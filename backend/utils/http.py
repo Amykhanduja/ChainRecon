@@ -49,6 +49,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 from backend import config
 from backend.logger import get_logger
 
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
 logger = get_logger("utils.http")
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -577,17 +579,24 @@ def _extract_ip_candidates(
     mechanisms cannot bypass IPv4 blocklists.
     """
     candidates: List[ipaddress._BaseAddress] = [ip_obj]
+
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             candidates.append(ip_obj.ipv4_mapped)
+        elif ip_obj in _NAT64_PREFIX:
+            candidates.append(
+                ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            )
+
         if ip_obj.sixtofour is not None:
             candidates.append(ip_obj.sixtofour)
+
         if ip_obj.teredo is not None:
             server_ip, client_ip = ip_obj.teredo
             candidates.append(server_ip)
             candidates.append(client_ip)
-    return candidates
 
+    return candidates
 
 def _is_unconditionally_blocked_ip(ip_obj: ipaddress._BaseAddress) -> bool:
     """
@@ -652,15 +661,12 @@ def is_ip_permitted(
     candidates = _extract_ip_candidates(ip_obj)
 
     # Step 2: Check global vs. loopback/private/non-global policy
-    effective_targets = (
-        [ip_obj.ipv4_mapped]
-        if (
-            isinstance(ip_obj, ipaddress.IPv6Address)
-            and ip_obj.ipv4_mapped is not None
-        )
-        else candidates
-    )
-
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        effective_targets = [ip_obj.ipv4_mapped]
+    elif isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _NAT64_PREFIX:
+        effective_targets = candidates[1:]
+    else:
+        effective_targets = candidates
     for target in effective_targets:
         is_public_global = (
             target.is_global

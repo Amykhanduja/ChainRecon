@@ -176,6 +176,7 @@ _LOCAL_PRIVATE_NETWORKS = tuple(
 _IPV4_MAPPED_PREFIX = ipaddress.ip_network("::ffff:0:0/96")
 _SIXTOFOUR_PREFIX = ipaddress.ip_network("2002::/16")
 _TEREDO_PREFIX = ipaddress.ip_network("2001:0000::/32")
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _APP_CONFIG_FIELDS = frozenset({
     "target_domain",
     "authorized_domains",
@@ -232,21 +233,28 @@ def _try_parse_ip_or_network(value: str):
 
 def _extract_ip_candidates(ip_obj) -> Tuple[Any, ...]:
     """
-    Returns ip_obj along with any embedded/mapped IPv4 transition addresses
-    (IPv4-mapped, 6to4, Teredo) so transition formats cannot bypass IP checks.
+    Returns ip_obj along with embedded/mapped IPv4 transition addresses
+    so transition formats cannot bypass IP checks.
     """
     candidates = [ip_obj]
+
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj.ipv4_mapped is not None:
             candidates.append(ip_obj.ipv4_mapped)
+        elif ip_obj in _NAT64_PREFIX:
+            candidates.append(
+                ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+            )
+
         if ip_obj.sixtofour is not None:
             candidates.append(ip_obj.sixtofour)
+
         if ip_obj.teredo is not None:
             server_ip, client_ip = ip_obj.teredo
             candidates.append(server_ip)
             candidates.append(client_ip)
-    return tuple(candidates)
 
+    return tuple(candidates)
 
 def _is_ip_in_blocked_ranges(ip_obj) -> bool:
     """Checks whether an ip_address (or embedded transition IP) falls into always-blocked ranges."""
@@ -346,6 +354,7 @@ def _is_network_blocked(net_obj) -> Optional[str]:
 
     embedded_specs = (
         (_IPV4_MAPPED_PREFIX, 0, 96, False),
+        (_NAT64_PREFIX, 0, 96, False),
         (_SIXTOFOUR_PREFIX, 80, 16, False),
         (_TEREDO_PREFIX, 64, 32, False),   # Teredo server IPv4 (uncomplemented)
         (_TEREDO_PREFIX, 0, 96, True),     # Teredo client IPv4 (complemented)
@@ -376,21 +385,20 @@ def _is_local_or_private_ip(ip_obj) -> bool:
 
 
 def _is_ip_in_networks(ip_obj, network_strs: Iterable[str]) -> bool:
-    """Checks whether ip_obj (or its IPv4-mapped IPv4 address) belongs to any CIDR in network_strs."""
-    candidates = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        candidates.append(ip_obj.ipv4_mapped)
+    """Checks whether an IP or its embedded IPv4 belongs to configured networks."""
+    candidates = _extract_ip_candidates(ip_obj)
 
     for net_str in network_strs:
         try:
             net = ipaddress.ip_network(net_str, strict=False)
         except ValueError:
             continue
+
         for cand in candidates:
             if cand.version == net.version and cand in net:
                 return True
-    return False
 
+    return False
 
 def _is_blocked_hostname(cleaned_host: str) -> bool:
     """Checks whether a normalized hostname matches or is a subdomain of ALWAYS_BLOCKED_HOSTS."""
@@ -1145,19 +1153,31 @@ class ScopeManager:
         if _is_ip_in_blocked_ranges(ip_obj):
             return False
 
-        # Any non-global, loopback, private, or reserved IP (including CGNAT and
-        # IPv4-mapped/transition representations) requires allow_local_lab=True
-        # and explicit coverage in local_lab_allowed_networks.
+        # Evaluate NAT64 destinations using their embedded IPv4 address.
+        # The NAT64 carrier itself is reserved, but a public embedded IPv4
+        # address should still follow the normal public-IP authorization policy.
         candidates = _extract_ip_candidates(ip_obj)
+
+        effective_targets = (
+            candidates[1:]
+            if isinstance(ip_obj, ipaddress.IPv6Address)
+            and ip_obj in _NAT64_PREFIX
+            else candidates
+        )
+
         if _is_local_or_private_ip(ip_obj) or any(
             not cand.is_global
             or cand.is_loopback
             or cand.is_private
             or cand.is_reserved
-            for cand in candidates
+            for cand in effective_targets
         ):
             if not self.config.allow_local_lab:
                 return False
-            return _is_ip_in_networks(ip_obj, self.config.local_lab_allowed_networks)
+
+            return _is_ip_in_networks(
+                ip_obj,
+                self.config.local_lab_allowed_networks,
+            )
 
         return True

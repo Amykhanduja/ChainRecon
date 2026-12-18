@@ -818,6 +818,65 @@ class TestConfigAndScopeManagement(unittest.TestCase):
         cfg_teredo = AppConfig(authorized_ips=(str(teredo_valid),))
         self.assertTrue(cfg_teredo.is_authorized(str(teredo_valid)))
         self.assertFalse(ScopeManager(cfg_teredo).is_ip_permitted(str(teredo_valid)))
+    def test_nat64_ipv6_transition_regression(self):
+        nat64_loopback = "64:ff9b::7f00:1"
+        nat64_public = "64:ff9b::5db8:d822"
+
+        cfg_lab = AppConfig(allow_local_lab=True)
+        cfg_default = AppConfig()
+
+        # NAT64 loopback requires explicit local-lab permission.
+        self.assertFalse(cfg_default.is_authorized(nat64_loopback))
+        self.assertFalse(
+            ScopeManager(cfg_default).is_ip_permitted(nat64_loopback)
+        )
+
+        self.assertTrue(cfg_lab.is_authorized(nat64_loopback))
+        self.assertTrue(
+            ScopeManager(cfg_lab).is_ip_permitted(nat64_loopback)
+        )
+
+        # A different local-lab network must not permit embedded loopback.
+        cfg_wrong_network = AppConfig(
+            allow_local_lab=True,
+            local_lab_allowed_networks=("192.0.2.0/24",),
+        )
+        self.assertFalse(cfg_wrong_network.is_authorized(nat64_loopback))
+        self.assertFalse(
+            ScopeManager(cfg_wrong_network).is_ip_permitted(nat64_loopback)
+        )
+
+        # Public NAT64 destinations still require explicit authorization.
+        self.assertFalse(cfg_default.is_authorized(nat64_public))
+
+        cfg_public = AppConfig(authorized_ips=(nat64_public,))
+        self.assertTrue(cfg_public.is_authorized(nat64_public))
+        self.assertTrue(
+            ScopeManager(cfg_public).is_ip_permitted(nat64_public)
+        )
+
+        # Embedded metadata and link-local addresses remain unconditionally blocked.
+        for embedded in (
+            "169.254.169.254",
+            "100.100.100.200",
+            "169.254.1.1",
+            "0.0.0.1",
+        ):
+            ip = int(ipaddress.IPv4Address(embedded))
+            addr = str(
+                ipaddress.IPv6Address(
+                    int(ipaddress.IPv6Address("64:ff9b::")) | ip
+                )
+            )
+
+            with self.subTest(embedded=embedded):
+                self.assertFalse(cfg_lab.is_authorized(addr))
+                self.assertFalse(
+                    ScopeManager(cfg_lab).is_ip_permitted(addr)
+                )
+
+                with self.assertRaises(ValueError):
+                    AppConfig(authorized_ips=(addr,))
 
     def test_cidr_blocked_ip_and_mapped_overlap_regression(self):
         blocked_cidrs = [
@@ -825,6 +884,8 @@ class TestConfigAndScopeManagement(unittest.TestCase):
             "169.254.0.0/16",          # Link-local / IMDS
             "::ffff:169.254.0.0/112",  # IPv4-mapped link-local / IMDS
             "::ffff:100.100.100.200/128",
+            "64:ff9b::a9fe:0/112",
+            "64:ff9b::6464:64c8/128",
             "2002:a9fe::/32",          # 6to4 link-local / IMDS
             "2002:6464:64c8::/48",     # 6to4 Alibaba metadata
         ]
@@ -950,6 +1011,7 @@ class TestConfigAndScopeManagement(unittest.TestCase):
                 cfg = AppConfig(authorized_ips=(valid_cidr,))
                 self.assertTrue(cfg.is_authorized(str(valid_teredo)))
                 self.assertFalse(ScopeManager(cfg).is_ip_permitted(str(valid_teredo)))
+
 
         # Test 5: Prefix boundary and field/complement anti-confusion cases
         # 5a. /96 leaves all 32 client bits variable -> spans 0.0.0.0/0 -> must be rejected
